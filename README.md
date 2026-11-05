@@ -41,7 +41,15 @@ connector up
 | `up` | Pulls the images, starts the stack and waits until the connector is actually running |
 | `info` | Prints identity, ports, API key, claims and public key |
 
-Run `connector <command> --help` for all options.
+### Getting help
+
+Every command lists its options with `--help`:
+
+```bash
+connector --help            # the available commands
+connector generate --help   # all the options of generate
+connector up --help         # all the options of up
+```
 
 ### `generate` options
 
