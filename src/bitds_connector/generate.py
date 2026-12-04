@@ -22,8 +22,8 @@ from bitds_connector import info, propiedades, stack, ui
 PLANTILLAS = files("bitds_connector") / "templates"
 
 # Fijadas al mismo commit de base-bit-ds: conector e IdentityHub tienen que ir a la par.
-IMAGE = "ghcr.io/bitds/provider-base:dcp-ffdfe0c"
-IH_IMAGE = "ghcr.io/bitds/identity-hub:dcp-ffdfe0c"
+IMAGE = "ghcr.io/bitds/provider-base:20261127"
+IH_IMAGE = "ghcr.io/bitds/identity-hub:20261127"
 VAULT_IMAGE = "hashicorp/vault:latest"
 CADDY_IMAGE = "caddy:2"
 
