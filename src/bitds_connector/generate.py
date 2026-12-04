@@ -6,16 +6,18 @@ IdentityHub arrancado.
 
 import argparse
 import base64
+import ipaddress
 import os
 import re
 import secrets
 import socket
 import sys
+import urllib.parse
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 
-from bitds_connector import info, propiedades, ui
+from bitds_connector import info, propiedades, stack, ui
 
 PLANTILLAS = files("bitds_connector") / "templates"
 
@@ -23,6 +25,16 @@ PLANTILLAS = files("bitds_connector") / "templates"
 IMAGE = "ghcr.io/bitds/provider-base:dcp-ffdfe0c"
 IH_IMAGE = "ghcr.io/bitds/identity-hub:dcp-ffdfe0c"
 VAULT_IMAGE = "hashicorp/vault:latest"
+CADDY_IMAGE = "caddy:2"
+
+# Con --https y una IP en --host, el dominio sale de aqui: 203-0-113-10.sslip.io
+# resuelve a 203.0.113.10 sin registrar nada, y Caddy le saca certificado.
+SSLIP = "sslip.io"
+PUERTOS_HTTPS = (80, 443)
+
+# Quien termina el TLS delante del participante (bitds.public.proxy).
+CADDY = "caddy"        # --https: el Caddy de este stack
+EXTERNO = "external"   # --url: un proxy del usuario, que la herramienta no toca
 
 PROG = "connector"
 SUPER_USER = "super-user"
@@ -39,6 +51,10 @@ PUBLICADOS = ("http", "management", "protocol", "public",
 # Valido a la vez en el DID, en compose, en postgres y en el YAML generado, sin escapar nada.
 PARTICIPANT_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?")
 
+# Cada tramo de la ruta de --url (https://dominio/tramo/...): va tal cual al DID,
+# separado por ':', y a las rutas de los servicios, asi que nada que haya que escapar.
+TRAMO = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+
 
 @dataclass
 class Participante:
@@ -47,9 +63,35 @@ class Participante:
     issuer_did: str
     puertos: dict
     secretos: dict
+    # Con HTTPS, el host[:puerto][/ruta] publico por el que se sirve todo, y quien pone
+    # el proxy (CADDY o EXTERNO). Sin HTTPS, None: todo va por http://host:puerto.
+    # Solo --url lleva ruta.
+    publico: str | None = None
+    proxy: str | None = None
+
+    @property
+    def https(self) -> bool:
+        return self.publico is not None
+
+    @property
+    def prefijo(self) -> str:
+        """La ruta de --url ('/algo'), o '' si no hay. Los servicios escuchan ya con ella."""
+        return info.prefijo_de(self.publico or "")
+
+    @property
+    def hostname(self) -> str:
+        if self.publico:
+            return urllib.parse.urlsplit(f"//{self.publico}").hostname
+        return self.host
+
+    @property
+    def url_publica(self) -> str:
+        return f"https://{self.publico}" if self.publico else ""
 
     @property
     def did(self) -> str:
+        if self.publico:
+            return did_https(self.publico, self.nombre)
         return did_de(self.host, self.puertos["ih_did"], self.nombre)
 
     @property
@@ -61,6 +103,9 @@ class Participante:
         return f"participant-{self.nombre}-db"
 
     def url(self, puerto: str, ruta: str) -> str:
+        """URL publica: con HTTPS va por el proxy, que enruta por la ruta."""
+        if self.publico:
+            return f"{self.url_publica}/{ruta}"
         return f"http://{self.host}:{self.puertos[puerto]}/{ruta}"
 
 
@@ -82,6 +127,71 @@ def did_valido(valor: str) -> str:
 def did_de(host: str, puerto_did: int, nombre: str) -> str:
     """did:web:h%3A18014:x se resuelve en http://h:18014/x/did.json, que es lo que publica el IdentityHub."""
     return f"did:web:{host}%3A{puerto_did}:{nombre}"
+
+
+def did_https(publico: str, nombre: str) -> str:
+    """did:web:d:x se resuelve en https://d/x/did.json. Un puerto que no sea el 443 va como %3A.
+
+    Con ruta, cada tramo es un segmento mas: did:web:d:a:x se resuelve en https://d/a/x/did.json.
+    """
+    host, _, ruta = publico.partition("/")
+    tramos = [host.replace(":", "%3A"), *filter(None, ruta.split("/")), nombre]
+    return "did:web:" + ":".join(tramos)
+
+
+def url_conector(valor: str) -> str:
+    """--url: https://dominio[:puerto][/ruta]. Devuelve el host[:puerto][/ruta] normalizado.
+
+    La ruta entra en el DID (did:web:dominio:ruta:nombre) y en las rutas de los
+    servicios, que escuchan ya con ella: el proxy reenvia sin reescribir nada.
+    No puede quitarla, porque el IdentityHub saca el DID de la ruta que recibe.
+    """
+    partes = urllib.parse.urlsplit(valor.strip())
+    error = None
+    try:
+        puerto = partes.port
+    except ValueError:
+        puerto, error = None, "the port is not valid"
+    if partes.scheme != "https":
+        error = "it has to start with https://"
+    elif not partes.hostname or partes.username or partes.password:
+        error = "it needs a domain, e.g. https://connector.example.org"
+    elif partes.query or partes.fragment:
+        error = "it cannot have a query (?) or a fragment (#)"
+    elif ":" in partes.hostname:
+        error = "IPv6 addresses are not supported: use a domain"
+    tramos = [t for t in partes.path.split("/") if t]
+    if not error and "//" in partes.path.rstrip("/"):
+        error = "the path has an empty segment (//)"
+    elif not error and not all(TRAMO.fullmatch(t) for t in tramos):
+        error = ("each part of the path has to be lowercase letters, digits or hyphens, "
+                 "not starting or ending with a hyphen (https://example.org/connector)")
+    if error:
+        raise argparse.ArgumentTypeError(f"'{valor}' is not a valid URL: {error}.")
+    host = partes.hostname.rstrip(".")
+    host = host if puerto in (None, 443) else f"{host}:{puerto}"
+    return "/".join([host, *tramos])
+
+
+def resuelve(host: str) -> bool:
+    try:
+        return bool(socket.getaddrinfo(host, None))
+    except (socket.gaierror, UnicodeError):
+        return False
+
+
+def dominio_https(host: str) -> str:
+    """El dominio para el certificado: el propio --host si es un nombre, o <ip>.sslip.io si es una IP."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host.lower().rstrip(".")
+    if ip.version != 4:
+        ui.fail(f"--https with an IPv6 --host is not supported: pass a domain that points to '{host}'.")
+    if not ip.is_global:
+        ui.fail(f"--https needs a public IP or domain in --host, and '{host}' is not public:\n"
+                "Let's Encrypt has to reach this server on ports 80 and 443.")
+    return f"{host.replace('.', '-')}.{SSLIP}"
 
 
 def clave_super_user() -> str:
@@ -107,6 +217,23 @@ def generar_secretos(previos: dict, ih_previos: dict) -> dict:
 
 def derivar_puertos(base: int) -> dict:
     return {nombre: base + offset for nombre, offset in OFFSETS.items()}
+
+
+def puerto_en_uso(puerto: int) -> bool:
+    """Si alguien escucha ya en el puerto. Para 80/443, que sin root no se pueden probar con bind."""
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", puerto)) == 0
+
+
+def comprobar_puertos_https() -> None:
+    """80 y 443 tienen que ser de Caddy. Si ya los tiene el Caddy de este despliegue, bien."""
+    ocupados = [p for p in PUERTOS_HTTPS if puerto_en_uso(p)]
+    if not ocupados or stack.estado("caddy") == "running":
+        return
+    ui.fail(f"--https needs ports 80 and 443, and {', '.join(map(str, ocupados))} already in use "
+            "on this server.\nStop whatever is listening there (another web server?), or "
+            "deploy without --https.")
 
 
 def puerto_libre(puerto: int) -> bool:
@@ -161,6 +288,41 @@ def base_configurada(props: Path) -> int | None:
     return int(puerto) - OFFSETS["http"] if puerto.isdigit() else None
 
 
+def modo_configurado(props: Path) -> tuple[str | None, str | None]:
+    """(proxy, host[:puerto] publico) del despliegue de aqui: (None, None) si va por HTTP."""
+    previas = propiedades.leer(props)
+    if previas.get("edc.iam.did.web.use.https") != "true":
+        return None, None
+    proxy = previas.get("bitds.public.proxy") or CADDY
+    publico = previas.get("bitds.public.url", "").removeprefix("https://") or None
+    return proxy, publico
+
+
+def elegir_modo(args: argparse.Namespace, props: Path) -> tuple[str | None, str | None]:
+    """--url, --https o --no-https si se pasan; si no, lo que ya esta desplegado aqui.
+
+    Recordarlo importa: el modo cambia el DID. En un despliegue nuevo hay que elegir:
+    el dataspace va por HTTPS, y HTTP solo vale para pruebas, pidiendolo a proposito.
+    """
+    if args.url:
+        return EXTERNO, args.url
+    if args.https is False:
+        return None, None
+    if args.https:
+        return CADDY, dominio_https(args.host)
+    if not props.exists():
+        ui.fail("Choose how the connector is published:\n"
+                "  --https       HTTPS with a Let's Encrypt certificate (deploys Caddy on 80/443)\n"
+                "  --url URL     HTTPS through your own reverse proxy, e.g. https://connector.example.org\n"
+                "  --no-https    plain HTTP, only for local tests: it cannot join an HTTPS dataspace")
+    proxy, publico = modo_configurado(props)
+    if proxy == EXTERNO and publico:
+        return EXTERNO, publico
+    if proxy == CADDY:
+        return CADDY, dominio_https(args.host)
+    return None, None
+
+
 # --- Ficheros ---
 
 def _desde_plantilla(destino: Path, plantilla: str, cambios: dict) -> None:
@@ -173,7 +335,7 @@ def escribir_conector(p: Participante, destino: Path) -> None:
     _desde_plantilla(destino, "provider-base-configuration.properties", {
         "edc.participant.id": p.did,
         "edc.participant.context.id": p.nombre,
-        "edc.hostname": p.host,
+        "edc.hostname": p.hostname,
         "web.http.port": p.puertos["http"],
         "web.http.management.port": p.puertos["management"],
         "web.http.protocol.port": p.puertos["protocol"],
@@ -181,6 +343,9 @@ def escribir_conector(p: Participante, destino: Path) -> None:
         "web.http.control.port": p.puertos["control"],
         "web.http.version.port": p.puertos["version"],
         "web.http.signaling.port": p.puertos["signaling"],
+        # Con ruta en --url, los servicios publicos ya la llevan: el proxy no reescribe.
+        "web.http.protocol.path": f"{p.prefijo}/protocol",
+        "web.http.public.path": f"{p.prefijo}/public",
         "web.http.management.auth.key": p.secretos["api_key"],
         "edc.dsp.callback.address": p.url("protocol", "protocol"),
         "edc.dataplane.api.public.baseurl": p.url("public", "public"),
@@ -193,6 +358,12 @@ def escribir_conector(p: Participante, destino: Path) -> None:
         "edc.iam.sts.oauth.client.secret.alias": f"{p.nombre}-sts-client-secret",
         "bitds.sts.client.secret": p.secretos["sts_secret"],
         "edc.iam.trustedissuer.issuerservice.id": p.issuer_did,
+        # Vale para todos los did:web que resuelve: tiene que coincidir con el resto del dataspace.
+        "edc.iam.did.web.use.https": str(p.https).lower(),
+        "bitds.public.url": p.url_publica,
+        "bitds.public.proxy": p.proxy or "",
+        # Adonde reenvia el proxy del usuario (--url): `up` lo usa al explicar un fallo.
+        "bitds.proxy.target": p.host if p.proxy == EXTERNO else "",
     })
 
 
@@ -201,6 +372,7 @@ def escribir_identityhub(p: Participante, destino: Path) -> None:
         "web.http.port": p.puertos["ih_http"],
         "web.http.identity.port": p.puertos["ih_identity"],
         "web.http.credentials.port": p.puertos["ih_credentials"],
+        "web.http.credentials.path": f"{p.prefijo}/api/credentials",
         "web.http.did.port": p.puertos["ih_did"],
         "web.http.sts.port": p.puertos["ih_sts"],
         "edc.ih.api.superuser.key": p.secretos["super_user_key"],
@@ -208,6 +380,7 @@ def escribir_identityhub(p: Participante, destino: Path) -> None:
         "edc.datasource.default.password": p.secretos["db_password"],
         "edc.datasource.default.url": f"jdbc:postgresql://db:5432/{IH_DB}",
         "edc.vault.hashicorp.token": p.secretos["vault_token"],
+        "edc.iam.did.web.use.https": str(p.https).lower(),
     })
 
 
@@ -222,11 +395,31 @@ def escribir_stack(p: Participante, out: Path, image: str, ih_image: str) -> Non
     (out / "vault" / "vault-init.sh").write_text((PLANTILLAS / "vault-init.sh").read_text())
 
     plantilla = (PLANTILLAS / "docker-compose.yml.tmpl").read_text()
-    (out / "docker-compose.yml").write_text(plantilla.format(
+    compose = plantilla.format(
         name=p.nombre, image=image, ih_image=ih_image, vault_image=VAULT_IMAGE,
         db_name=p.db_name, db_user=p.db_user, db_password=p.secretos["db_password"],
         uid=os.getuid(), gid=os.getgid(), **p.puertos,
-    ))
+    )
+    if p.proxy == CADDY:
+        # `services` es lo ultimo del compose: el servicio de Caddy se anade al final.
+        compose += (PLANTILLAS / "caddy-service.yml.tmpl").read_text().format(
+            domain=p.publico, caddy_image=CADDY_IMAGE)
+        escribir_caddy(p, out)
+    (out / "docker-compose.yml").write_text(compose)
+
+
+def escribir_caddy(p: Participante, out: Path) -> None:
+    # data/ y config/ se crean aqui para que el directorio sea del usuario, no de root.
+    for carpeta in ("data", "config"):
+        (out / "caddy" / carpeta).mkdir(parents=True, exist_ok=True)
+    texto = (PLANTILLAS / "Caddyfile").read_text()
+    for marcador, valor in {"__DOMAIN__": p.publico, "__NAME__": p.nombre,
+                            "__IH_DID__": p.puertos["ih_did"],
+                            "__IH_CREDENTIALS__": p.puertos["ih_credentials"],
+                            "__PROTOCOL__": p.puertos["protocol"],
+                            "__PUBLIC__": p.puertos["public"]}.items():
+        texto = texto.replace(marcador, str(valor))
+    (out / "caddy" / "Caddyfile").write_text(texto)
 
 
 # --- Comando ---
@@ -239,7 +432,7 @@ def confirmar_sobrescritura(force: bool) -> None:
         "  - A NEW management API key is generated. The one you saved will stop working.\n"
         "  - The database password, the vault token, the IdentityHub super-user key\n"
         "    and the STS client secret are kept, so the existing data still works.\n"
-        "  - Changing --host or --port-base changes the participant DID: the\n"
+        "  - Changing --host, --port-base, --https or --url changes the participant DID: the\n"
         "    participant would have to be registered again (`docker compose down -v`).\n",
         file=sys.stderr,
     )
@@ -264,6 +457,19 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                    help=f"IdentityHub image to deploy (default: {IH_IMAGE}).")
     p.add_argument("--force", action="store_true",
                    help="Regenerate without asking (for non-interactive use).")
+    modo = p.add_mutually_exclusive_group()
+    modo.add_argument("--https", action=argparse.BooleanOptionalAction, default=None,
+                      help="Serve the DID, DSP and data plane over HTTPS on ports 80/443, with a "
+                           "Let's Encrypt certificate (Caddy). With an IP in --host the domain is "
+                           f"<ip-with-dashes>.{SSLIP}. Needed when the dataspace resolves did:web "
+                           "over HTTPS. --no-https: plain HTTP, only for local tests. One of "
+                           "--https, --url or --no-https is required in a new deployment; when "
+                           "regenerating, the current one is kept.")
+    modo.add_argument("--url", type=url_conector, default=None,
+                      help="Public HTTPS URL of the connector when you already have your own "
+                           "reverse proxy in front of it (e.g. https://connector.example.org, "
+                           "or https://example.org/connector to share a domain). "
+                           "No Caddy is deployed: generate prints the routes your proxy needs.")
     p.add_argument("--port-base", type=int, default=None,
                    help="Port block base. Defaults to the one already deployed here, "
                         "or the first free block on the server.")
@@ -272,6 +478,10 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
 def mostrar(p: Participante, args: argparse.Namespace, out: Path) -> None:
     ui.title(f"Connector '{p.nombre}' configured in {out}")
     ui.field("Participant DID", p.did)
+    if p.proxy == CADDY:
+        ui.field("HTTPS", f"{p.url_publica} (ports 80 and 443 must be open)")
+    elif p.proxy == EXTERNO:
+        ui.field("HTTPS", f"{p.url_publica} (your own proxy)")
     ui.field("Trusted issuer", p.issuer_did)
     ui.field("Connector image", args.image)
     ui.field("IdentityHub image", args.ih_image)
@@ -281,6 +491,16 @@ def mostrar(p: Participante, args: argparse.Namespace, out: Path) -> None:
                                   f"did={p.puertos['ih_did']} "
                                   f"identity={p.puertos['ih_identity']}")
     ui.field("API key", p.secretos["api_key"])
+    if p.proxy == EXTERNO:
+        ui.title(f"Configure your proxy for {p.url_publica}")
+        rutas = info.rutas_proxy(p.nombre, p.host, p.puertos, p.prefijo)
+        ancho = max(22, *(len(ruta) + 2 for ruta, _ in rutas))  # con prefijo no caben en 22
+        for ruta, destino in rutas:
+            ui.field(ruta, destino, ancho)
+        print("  Keep the original Host header: the IdentityHub uses it to know which DID to serve.\n"
+              "  `connector up` checks it at the end.")
+        if p.prefijo:
+            print(f"  Forward the paths as they are, with {p.prefijo} in front: do not strip it.")
     print(f"\nNext step: {ui.cyan(PROG + ' up')}")
 
 
@@ -295,12 +515,21 @@ def run(args: argparse.Namespace) -> None:
     if props.exists():
         confirmar_sobrescritura(args.force)
 
+    proxy, publico = elegir_modo(args, props)
+    if proxy == CADDY:
+        comprobar_puertos_https()
+    elif proxy == EXTERNO and not resuelve(urllib.parse.urlsplit(f"//{publico}").hostname):
+        ui.fail(f"The domain of --url https://{publico} does not resolve in DNS.\n"
+                "Create its DNS record first, pointing to your proxy.")
+
     participante = Participante(
         nombre=args.participant_id,
         host=args.host,
         issuer_did=args.issuer_did,
         puertos=derivar_puertos(elegir_base(args.port_base, base_configurada(props))),
         secretos=generar_secretos(propiedades.leer(props), propiedades.leer(ih_props)),
+        publico=publico,
+        proxy=proxy,
     )
 
     escribir_conector(participante, props)

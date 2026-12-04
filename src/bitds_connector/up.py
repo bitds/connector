@@ -5,14 +5,18 @@ lo entrega al dar de alta al participante.
 """
 
 import argparse
+import json
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
-from bitds_connector import identityhub, info, stack, ui
+from bitds_connector import identityhub, info, propiedades, stack, ui
 from bitds_connector.stack import compose
 
 COMPOSE_FILE = "docker-compose.yml"
+CADDYFILE = "caddy/Caddyfile"
 
 
 def comprobar_entorno() -> None:
@@ -67,6 +71,63 @@ def esperar_conector(timeout: int, intervalo: int = 5, sondeos_estables: int = 2
                            "provider")
 
 
+def leer_did(url: str, did: str) -> str | None:
+    """None si en la URL se sirve el documento de `did`; si no, lo que fallo."""
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            cuerpo = r.read()
+    except urllib.error.HTTPError as e:
+        return f"HTTP {e.code}"
+    except OSError as e:
+        return str(getattr(e, "reason", e))
+    try:
+        servido = json.loads(cuerpo).get("id")
+    except (ValueError, AttributeError):
+        return "the answer is not a DID document"
+    if servido != did:
+        # Pasa si el proxy cambia la cabecera Host: el IdentityHub busca el DID por ella.
+        return f"it serves the DID '{servido}', not '{did}'"
+    return None
+
+
+def comprobar_did_https(timeout: int, intervalo: int = 5) -> None:
+    """Espera a que el did.json se sirva por HTTPS, con certificado valido y el DID correcto.
+
+    Solo avisa si no llega: desde la propia maquina puede fallar aunque desde fuera
+    funcione (routers sin hairpin NAT), y el stack ya esta arriba.
+    """
+    props = propiedades.leer(info.PROPS_FILE)
+    did = props.get("edc.participant.id", "")
+    url = info.url_did(did, https=True)
+    limite = time.monotonic() + timeout
+    while True:
+        fallo = leer_did(url, did)
+        if fallo is None:
+            ui.ok(f"DID document served over HTTPS: {url}")
+            return
+        if time.monotonic() + intervalo >= limite:
+            break
+        time.sleep(intervalo)
+
+    consejo = ("check that ports 80 and 443 are open to the internet, and look at\n"
+               "`docker compose logs caddy`.")
+    if info.proxy(props) == "external":
+        ih = propiedades.leer(info.IH_PROPS_FILE)
+        host = props.get("bitds.proxy.target") or "<this server>"
+        prefijo = info.prefijo(props)
+        lista = info.rutas_proxy(props.get("edc.participant.context.id", "?"), host,
+                                 info.puertos_de(props, ih), prefijo)
+        ancho = max(22, *(len(ruta) for ruta, _ in lista))
+        rutas = "\n".join(f"  {ruta:<{ancho}} -> {destino}" for ruta, destino in lista)
+        consejo = ("check that your proxy routes these paths and keeps the\n"
+                   f"original Host header:\n{rutas}")
+        if prefijo:
+            consejo += f"\nForward them as they are, without stripping {prefijo}."
+    ui.warn(f"Could not fetch the DID document at {url}: {fallo}.\n"
+            "If it works from another machine, this server just cannot reach itself by its\n"
+            f"public address and everything is fine. Otherwise {consejo}")
+
+
 def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--timeout", type=int, default=120,
                    help="Seconds to wait for each component to start (default 120).")
@@ -91,11 +152,19 @@ def run(args: argparse.Namespace) -> None:
     identityhub.registrar(args.timeout)
 
     ui.step("Starting the connector...")
-    compose("up", "-d")
+    # --remove-orphans: quita el Caddy de un despliegue anterior con --https si ya no se usa.
+    compose("up", "-d", "--remove-orphans")
     stack.recrear_si_desfasado("provider", info.PROPS_FILE)
+    props = propiedades.leer(info.PROPS_FILE)
+    if info.proxy(props) == "caddy" and Path(CADDYFILE).exists():
+        stack.recrear_si_desfasado("caddy", CADDYFILE)
 
     ui.step("Waiting for the connector to start...")
     esperar_conector(args.timeout)
     ui.ok("Connector is up.")
+
+    if info.usa_https(props):
+        ui.step("Checking the DID document over HTTPS (the first certificate can take a minute)...")
+        comprobar_did_https(args.timeout)
 
     info.resumen(info.estados())

@@ -78,8 +78,8 @@ def manifiesto(props: dict, ih: dict) -> dict:
     """El participante tal como se da de alta. Sus dos endpoints acaban en el did.json."""
     contexto = props["edc.participant.context.id"]
     did = props["edc.participant.id"]
-    credential_service = (f"http://{props['edc.hostname']}:{ih['web.http.credentials.port']}"
-                          f"/api/credentials/v1/participants/{contexto}")
+    credential_service = (f"{info.url_credential_service(props, ih)}"
+                          f"/v1/participants/{contexto}")
     return {
         "participantContextId": contexto,
         "did": did,

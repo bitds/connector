@@ -88,7 +88,8 @@ jobs:
           # plantillas, que es donde un cambio rompe sin que el import falle.
           cd "$(mktemp -d)"
           "$PYZ" generate --participant-id ci-smoke --host 203.0.113.10 \
-                          --issuer-did did:web:issuer.example.org%3A7183:issuer --force
+                          --issuer-did did:web:issuer.example.org%3A7183:issuer \
+                          --no-https --force
           test -f docker-compose.yml
           test -f db-init.sql
           test -f vault/vault-init.sh

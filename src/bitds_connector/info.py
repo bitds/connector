@@ -11,12 +11,73 @@ PROPS_FILE = "provider_config_secret.properties"
 IH_PROPS_FILE = "identityhub_config_secret.properties"
 
 
-def url_did(did: str) -> str | None:
+def url_did(did: str, https: bool = False) -> str | None:
     """URL del did.json de un did:web. El puerto va codificado como %3A."""
     if not did.startswith("did:web:"):
         return None
     host, *ruta = did.removeprefix("did:web:").split(":")
-    return f"http://{host.replace('%3A', ':')}/{'/'.join(ruta)}/did.json"
+    esquema = "https" if https else "http"
+    return f"{esquema}://{host.replace('%3A', ':')}/{'/'.join(ruta)}/did.json"
+
+
+def usa_https(props: dict) -> bool:
+    return props.get("edc.iam.did.web.use.https") == "true"
+
+
+def url_publica(props: dict) -> str | None:
+    """https://dominio[:puerto] por el que se sirve el participante, o None si va por HTTP."""
+    if not usa_https(props):
+        return None
+    # Despliegues con --https anteriores a bitds.public.url: el dominio es edc.hostname.
+    return props.get("bitds.public.url") or f"https://{props.get('edc.hostname', '?')}"
+
+
+def proxy(props: dict) -> str | None:
+    """'caddy' (--https), 'external' (--url) o None (HTTP)."""
+    if not usa_https(props):
+        return None
+    return props.get("bitds.public.proxy") or "caddy"
+
+
+def prefijo_de(publico: str) -> str:
+    """'dominio/a/b' -> '/a/b'; 'dominio' -> ''."""
+    _, barra, ruta = publico.partition("/")
+    return barra + ruta
+
+
+def prefijo(props: dict) -> str:
+    """La ruta de --url https://dominio/ruta ('/ruta'), o '' si no lleva."""
+    return prefijo_de((url_publica(props) or "").removeprefix("https://"))
+
+
+def rutas_proxy(nombre: str, host: str, puertos: dict, prefijo: str = "") -> list[tuple[str, str]]:
+    """Lo que el proxy tiene que enrutar a cada servicio. El Caddyfile hace lo mismo.
+
+    El prefijo de --url va delante y se reenvia tal cual: los servicios ya escuchan con el.
+    """
+    return [
+        (f"{prefijo}/{nombre}/did.json", f"{host}:{puertos['ih_did']}"),
+        (f"{prefijo}/api/credentials/*", f"{host}:{puertos['ih_credentials']}"),
+        (f"{prefijo}/protocol/*", f"{host}:{puertos['protocol']}"),
+        (f"{prefijo}/public/*", f"{host}:{puertos['public']}"),
+    ]
+
+
+def puertos_de(props: dict, ih: dict) -> dict:
+    """Los puertos que necesita rutas_proxy, leidos de las properties."""
+    return {"ih_did": ih.get("web.http.did.port", "?"),
+            "ih_credentials": ih.get("web.http.credentials.port", "?"),
+            "protocol": props.get("web.http.protocol.port", "?"),
+            "public": props.get("web.http.public.port", "?")}
+
+
+def url_credential_service(props: dict, ih: dict) -> str:
+    """Con HTTPS va por el proxy; sin HTTPS, directo al puerto del IdentityHub."""
+    publica = url_publica(props)
+    if publica:
+        return f"{publica}/api/credentials"
+    return (f"http://{props.get('edc.hostname', '?')}:"
+            f"{ih.get('web.http.credentials.port', '?')}/api/credentials")
 
 
 def estados() -> dict:
@@ -33,15 +94,18 @@ def resumen(estados: dict | None = None) -> None:
     props = propiedades.leer(PROPS_FILE)
     ih = propiedades.leer(IH_PROPS_FILE)
     did = props.get("edc.participant.id", "?")
+    https = usa_https(props)
     registrado = props.get("bitds.sts.client.secret")
 
     ui.title("Participant")
     if estados is not None:
         ui.field("Connector", _pintar_estado(estados.get("provider")))
         ui.field("IdentityHub", _pintar_estado(estados.get("identityhub")))
-    ui.field("Connector URL", f"http://{props.get('edc.hostname', '?')}")
+    ui.field("Connector URL", url_publica(props) or f"http://{props.get('edc.hostname', '?')}")
     ui.field("DID (ID de conexión)", did)
-    ui.field("DID document", url_did(did) or "?")
+    ui.field("DID document", url_did(did, https) or "?")
+    ui.field("HTTPS", {"caddy": ui.green("yes, Caddy (Let's Encrypt)"),
+                       "external": ui.green("yes, your own proxy")}.get(proxy(props), "no"))
     ui.field("DSP callback", props.get("edc.dsp.callback.address", "?"))
     ui.field("Trusted issuer", props.get("edc.iam.trustedissuer.issuerservice.id", "?"))
     ui.field("STS registered", ui.green("yes") if registrado else ui.yellow("no, run `connector up`"))
@@ -58,9 +122,10 @@ def resumen(estados: dict | None = None) -> None:
     ui.title("Credentials")
     ui.field("Management API key", props.get("web.http.management.auth.key", "?"))
     ui.field("Identity Hub API key", ih.get("edc.ih.api.superuser.key", "?"))
-    ui.field("Credential service", f"http://{props.get('edc.hostname', '?')}:"
-                                   f"{ih.get('web.http.credentials.port', '?')}/api/credentials")
-    ui.field("Identity API", f"http://{props.get('edc.hostname', '?')}:"
+    ui.field("Credential service", url_credential_service(props, ih))
+    # No pasa por el proxy: con --url el dominio es del proxy, no de este servidor.
+    servidor = props.get("bitds.proxy.target") or props.get("edc.hostname", "?")
+    ui.field("Identity API", f"http://{servidor}:"
                              f"{ih.get('web.http.identity.port', '?')}/api/identity")
 
 

@@ -20,7 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from bitds_connector import cli, generate, info, propiedades  # noqa: E402
+from bitds_connector import cli, generate, identityhub, info, propiedades, up  # noqa: E402
 
 
 class ParticipantId(unittest.TestCase):
@@ -121,6 +121,61 @@ class Identidad(unittest.TestCase):
         self.assertEqual(did, "did:web:203.0.113.10%3A18014:acme")
         self.assertEqual(info.url_did(did), "http://203.0.113.10:18014/acme/did.json")
 
+    def test_did_https_y_su_url(self):
+        did = generate.did_https("1-2-3-4.sslip.io", "acme")
+        self.assertEqual(did, "did:web:1-2-3-4.sslip.io:acme")
+        self.assertEqual(info.url_did(did, https=True), "https://1-2-3-4.sslip.io/acme/did.json")
+
+    def test_dominio_https(self):
+        self.assertEqual(generate.dominio_https("1.2.3.4"), "1-2-3-4.sslip.io")
+        self.assertEqual(generate.dominio_https("Conector.Example.org."), "conector.example.org")
+        # Ni privadas, ni loopback, ni IPv6: Let's Encrypt no llegaria o sslip no aplica.
+        # 203.0.113.0/24 es de documentacion: tampoco es publica.
+        for host in ("192.168.1.60", "10.0.0.1", "127.0.0.1", "203.0.113.10", "2001:4860::1"):
+            with self.subTest(host=host), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                generate.dominio_https(host)
+
+    def test_url_conector(self):
+        validas = {
+            "https://Conector.Example.org": "conector.example.org",
+            "https://conector.example.org/": "conector.example.org",
+            "https://conector.example.org:443": "conector.example.org",
+            "https://conector.example.org:8443": "conector.example.org:8443",
+            "https://example.org/inferia": "example.org/inferia",
+            "https://example.org/inferia/": "example.org/inferia",
+            "https://example.org:8443/a/b-2": "example.org:8443/a/b-2",
+        }
+        for valor, esperado in validas.items():
+            with self.subTest(valor=valor):
+                self.assertEqual(generate.url_conector(valor), esperado)
+        for valor in ("http://conector.example.org", "conector.example.org",
+                      "https://conector.example.org?a=1", "https://conector.example.org/#x",
+                      "https://user:pw@conector.example.org", "https://[2001:db8::1]",
+                      "https://conector.example.org:99999", "https://",
+                      "https://example.org/Inferia", "https://example.org/a//b",
+                      "https://example.org/a:b", "https://example.org/-a",
+                      "https://example.org/a%20b", "https://example.org/a_b"):
+            with self.subTest(valor=valor), self.assertRaises(argparse.ArgumentTypeError):
+                generate.url_conector(valor)
+
+    def test_did_https_con_puerto(self):
+        did = generate.did_https("conector.example.org:8443", "acme")
+        self.assertEqual(did, "did:web:conector.example.org%3A8443:acme")
+        self.assertEqual(info.url_did(did, https=True),
+                         "https://conector.example.org:8443/acme/did.json")
+
+    def test_did_https_con_ruta(self):
+        did = generate.did_https("example.org:8443/a/b", "acme")
+        self.assertEqual(did, "did:web:example.org%3A8443:a:b:acme")
+        self.assertEqual(info.url_did(did, https=True), "https://example.org:8443/a/b/acme/did.json")
+
+    def test_prefijo(self):
+        https = {"edc.iam.did.web.use.https": "true"}
+        self.assertEqual(info.prefijo({**https, "bitds.public.url": "https://example.org/a/b"}), "/a/b")
+        self.assertEqual(info.prefijo({**https, "bitds.public.url": "https://example.org:8443"}), "")
+        self.assertEqual(info.prefijo({}), "")
+
     def test_clave_super_user(self):
         prefijo, _, secreto = generate.clave_super_user().partition(".")
         self.assertEqual(prefijo, "c3VwZXItdXNlcg==")  # base64("super-user")
@@ -136,17 +191,25 @@ class GenerateCompleto(unittest.TestCase):
         cwd = os.getcwd()
         os.chdir(self.dir.name)
         self.addCleanup(os.chdir, cwd)
-        parche = mock.patch.object(generate, "puerto_libre", lambda p: True)
-        parche.start()
-        self.addCleanup(parche.stop)
+        for nombre, valor in (("puerto_libre", True), ("puerto_en_uso", False),
+                              ("resuelve", True)):
+            parche = mock.patch.object(generate, nombre, lambda p, v=valor: v)
+            parche.start()
+            self.addCleanup(parche.stop)
 
-    def generar(self, *extra):
+    def generar(self, *extra, host="203.0.113.10"):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            cli.main(["generate", "--participant-id", "acme-labs", "--host", "203.0.113.10",
+            cli.main(["generate", "--participant-id", "acme-labs", "--host", host,
                       "--issuer-did", "did:web:issuer.example.org%3A7183:issuer", *extra])
 
+    def generar_http(self, *extra):
+        self.generar("--no-https", *extra)
+
+    def generar_https(self, *extra):
+        self.generar("--https", *extra, host="1.2.3.4")
+
     def test_ficheros(self):
-        self.generar()
+        self.generar_http()
         d = Path(self.dir.name)
         did = "did:web:203.0.113.10%3A18014:acme-labs"
 
@@ -185,9 +248,230 @@ class GenerateCompleto(unittest.TestCase):
         self.assertTrue((d / "vault" / "keys").is_dir())
         self.assertTrue((d / "keys").is_dir())
 
+    def test_sin_https_no_hay_caddy(self):
+        self.generar_http()
+        d = Path(self.dir.name)
+        self.assertIn("edc.iam.did.web.use.https=false\n",
+                      (d / "provider_config_secret.properties").read_text())
+        self.assertIn("edc.iam.did.web.use.https=false\n",
+                      (d / "identityhub_config_secret.properties").read_text())
+        self.assertNotIn("caddy", (d / "docker-compose.yml").read_text())
+        self.assertFalse((d / "caddy").exists())
+
+    def test_https(self):
+        self.generar_https()
+        d = Path(self.dir.name)
+        dominio = "1-2-3-4.sslip.io"
+        did = f"did:web:{dominio}:acme-labs"
+
+        texto = (d / "provider_config_secret.properties").read_text()
+        self.assertIn(f"edc.participant.id={did}\n", texto)
+        self.assertIn(f"edc.iam.sts.oauth.client.id={did}\n", texto)
+        self.assertIn(f"edc.hostname={dominio}\n", texto)
+        self.assertIn(f"edc.dsp.callback.address=https://{dominio}/protocol\n", texto)
+        self.assertIn(f"edc.dataplane.api.public.baseurl=https://{dominio}/public\n", texto)
+        self.assertIn("edc.iam.did.web.use.https=true\n", texto)
+        self.assertEqual(texto.count("edc.iam.did.web.use.https="), 1)
+        self.assertIn("edc.iam.did.web.use.https=true\n",
+                      (d / "identityhub_config_secret.properties").read_text())
+
+        compose = (d / "docker-compose.yml").read_text()
+        self.assertIn('image: "caddy:2"', compose)
+        self.assertIn('"443:443"', compose)
+        self.assertNotIn("{", compose)
+
+        caddyfile = (d / "caddy" / "Caddyfile").read_text()
+        self.assertIn(f"{dominio} {{", caddyfile)
+        self.assertIn("handle /acme-labs/did.json {", caddyfile)
+        self.assertIn("reverse_proxy identityhub:18014", caddyfile)
+        self.assertIn("reverse_proxy identityhub:18013", caddyfile)
+        self.assertIn("reverse_proxy provider:18004", caddyfile)
+        self.assertIn("reverse_proxy provider:18101", caddyfile)
+        # Ningun marcador sin sustituir (el comentario de cabecera nombra __X__, de una letra).
+        self.assertNotRegex(caddyfile, r"__[A-Z][A-Z_]+__")
+        self.assertTrue((d / "caddy" / "data").is_dir())
+
+        # El manifiesto del alta publica el Credential Service por HTTPS.
+        props = propiedades.leer(d / "provider_config_secret.properties")
+        ih = propiedades.leer(d / "identityhub_config_secret.properties")
+        servicios = identityhub.manifiesto(props, ih)["serviceEndpoints"]
+        self.assertEqual(servicios[0]["serviceEndpoint"],
+                         f"https://{dominio}/api/credentials/v1/participants/acme-labs")
+        self.assertEqual(servicios[1]["serviceEndpoint"], f"https://{dominio}/protocol")
+
+    def test_https_con_dominio(self):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["generate", "--participant-id", "acme", "--host", "conector.example.org",
+                      "--issuer-did", "did:web:issuer.example.org:issuer", "--https"])
+        texto = (Path(self.dir.name) / "provider_config_secret.properties").read_text()
+        self.assertIn("edc.participant.id=did:web:conector.example.org:acme\n", texto)
+
+    def test_https_se_recuerda_al_regenerar(self):
+        # Cambiar de modo cambia el DID: sin decir nada, se queda el que habia.
+        self.generar_https()
+        self.generar("--force", host="1.2.3.4")
+        texto = (Path(self.dir.name) / "provider_config_secret.properties").read_text()
+        self.assertIn("edc.iam.did.web.use.https=true\n", texto)
+        self.generar("--force", "--no-https", host="1.2.3.4")
+        d = Path(self.dir.name)
+        self.assertIn("edc.iam.did.web.use.https=false\n",
+                      (d / "provider_config_secret.properties").read_text())
+        self.assertNotIn("caddy", (d / "docker-compose.yml").read_text())
+
+    def test_https_puertos_ocupados(self):
+        with mock.patch.object(generate, "puerto_en_uso", lambda p: p == 443), \
+                mock.patch.object(generate.stack, "estado", lambda s: None), \
+                self.assertRaises(SystemExit):
+            self.generar_https()
+
+    def test_https_puertos_del_propio_caddy(self):
+        with mock.patch.object(generate, "puerto_en_uso", lambda p: True), \
+                mock.patch.object(generate.stack, "estado", lambda s: "running"):
+            self.generar_https()
+
+    def test_url_propia(self):
+        self.generar("--url", "https://conector.example.org")
+        d = Path(self.dir.name)
+        did = "did:web:conector.example.org:acme-labs"
+        props = propiedades.leer(d / "provider_config_secret.properties")
+        ih = propiedades.leer(d / "identityhub_config_secret.properties")
+        self.assertEqual(props["edc.participant.id"], did)
+        self.assertEqual(props["edc.hostname"], "conector.example.org")
+        self.assertEqual(props["edc.dsp.callback.address"], "https://conector.example.org/protocol")
+        self.assertEqual(props["edc.dataplane.api.public.baseurl"],
+                         "https://conector.example.org/public")
+        self.assertEqual(props["edc.iam.did.web.use.https"], "true")
+        self.assertEqual(props["bitds.public.url"], "https://conector.example.org")
+        self.assertEqual(props["bitds.public.proxy"], "external")
+        self.assertEqual(props["bitds.proxy.target"], "203.0.113.10")
+        self.assertEqual(ih["edc.iam.did.web.use.https"], "true")
+        # Sin Caddy: el proxy es del usuario.
+        self.assertNotIn("caddy", (d / "docker-compose.yml").read_text())
+        self.assertFalse((d / "caddy").exists())
+        servicios = identityhub.manifiesto(props, ih)["serviceEndpoints"]
+        self.assertEqual(servicios[0]["serviceEndpoint"],
+                         "https://conector.example.org/api/credentials/v1/participants/acme-labs")
+
+    def test_url_con_puerto(self):
+        self.generar("--url", "https://conector.example.org:8443")
+        props = propiedades.leer(Path(self.dir.name) / "provider_config_secret.properties")
+        self.assertEqual(props["edc.participant.id"], "did:web:conector.example.org%3A8443:acme-labs")
+        self.assertEqual(props["edc.dsp.callback.address"],
+                         "https://conector.example.org:8443/protocol")
+
+    def test_url_con_ruta(self):
+        self.generar("--url", "https://example.org/inferia")
+        d = Path(self.dir.name)
+        props = propiedades.leer(d / "provider_config_secret.properties")
+        ih = propiedades.leer(d / "identityhub_config_secret.properties")
+        self.assertEqual(props["edc.participant.id"], "did:web:example.org:inferia:acme-labs")
+        self.assertEqual(props["edc.iam.sts.oauth.client.id"], "did:web:example.org:inferia:acme-labs")
+        self.assertEqual(props["edc.hostname"], "example.org")
+        self.assertEqual(props["bitds.public.url"], "https://example.org/inferia")
+        # Los servicios escuchan ya con la ruta: el proxy reenvia sin quitarla.
+        self.assertEqual(props["web.http.protocol.path"], "/inferia/protocol")
+        self.assertEqual(props["web.http.public.path"], "/inferia/public")
+        self.assertEqual(ih["web.http.credentials.path"], "/inferia/api/credentials")
+        self.assertEqual(ih["web.http.did.path"], "/")
+        self.assertEqual(props["edc.dsp.callback.address"], "https://example.org/inferia/protocol")
+        self.assertEqual(props["edc.dataplane.api.public.baseurl"], "https://example.org/inferia/public")
+        self.assertEqual(props["edc.dataplane.proxy.public.endpoint"],
+                         "https://example.org/inferia/public")
+        servicios = identityhub.manifiesto(props, ih)["serviceEndpoints"]
+        self.assertEqual(servicios[0]["serviceEndpoint"],
+                         "https://example.org/inferia/api/credentials/v1/participants/acme-labs")
+        self.assertEqual(info.url_did(props["edc.participant.id"], https=True),
+                         "https://example.org/inferia/acme-labs/did.json")
+
+    def test_url_sin_ruta_deja_las_rutas_de_siempre(self):
+        self.generar("--url", "https://example.org/inferia")
+        self.generar("--force", "--url", "https://conector.example.org")
+        d = Path(self.dir.name)
+        props = propiedades.leer(d / "provider_config_secret.properties")
+        ih = propiedades.leer(d / "identityhub_config_secret.properties")
+        self.assertEqual(props["web.http.protocol.path"], "/protocol")
+        self.assertEqual(props["web.http.public.path"], "/public")
+        self.assertEqual(ih["web.http.credentials.path"], "/api/credentials")
+
+    def test_url_con_ruta_se_recuerda_al_regenerar(self):
+        self.generar("--url", "https://example.org/inferia")
+        self.generar("--force")
+        props = propiedades.leer(Path(self.dir.name) / "provider_config_secret.properties")
+        self.assertEqual(props["edc.participant.id"], "did:web:example.org:inferia:acme-labs")
+        self.assertEqual(props["web.http.protocol.path"], "/inferia/protocol")
+
+    def test_url_con_ruta_imprime_las_rutas_del_proxy(self):
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida), contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["generate", "--participant-id", "acme", "--host", "203.0.113.10",
+                      "--issuer-did", "did:web:issuer.example.org:issuer",
+                      "--url", "https://example.org/inferia"])
+        texto = salida.getvalue()
+        for ruta, destino in (("/inferia/acme/did.json", "203.0.113.10:18014"),
+                              ("/inferia/api/credentials/\\*", "203.0.113.10:18013"),
+                              ("/inferia/protocol/\\*", "203.0.113.10:18004"),
+                              ("/inferia/public/\\*", "203.0.113.10:18101")):
+            self.assertRegex(texto, rf"{ruta}.*{destino}")
+        self.assertIn("do not strip it", texto)
+
+    def test_url_imprime_las_rutas_del_proxy(self):
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida), contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["generate", "--participant-id", "acme", "--host", "203.0.113.10",
+                      "--issuer-did", "did:web:issuer.example.org:issuer",
+                      "--url", "https://conector.example.org"])
+        texto = salida.getvalue()
+        for ruta, destino in (("/acme/did.json", "203.0.113.10:18014"),
+                              ("/api/credentials/*", "203.0.113.10:18013"),
+                              ("/protocol/*", "203.0.113.10:18004"),
+                              ("/public/*", "203.0.113.10:18101")):
+            self.assertRegex(texto, rf"{ruta}.*{destino}")
+        self.assertIn("Host header", texto)
+
+    def test_url_sin_dns(self):
+        with mock.patch.object(generate, "resuelve", lambda h: False), \
+                self.assertRaises(SystemExit) as error:
+            self.generar("--url", "https://no-existe.example.org")
+        self.assertIn("does not resolve", str(error.exception))
+        self.assertFalse((Path(self.dir.name) / "provider_config_secret.properties").exists())
+
+    def test_url_y_https_no_van_juntos(self):
+        for flag in ("--https", "--no-https"):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit):
+                self.generar("--url", "https://conector.example.org", flag)
+
+    def test_url_se_recuerda_al_regenerar(self):
+        self.generar("--url", "https://conector.example.org")
+        self.generar("--force")
+        props = propiedades.leer(Path(self.dir.name) / "provider_config_secret.properties")
+        self.assertEqual(props["edc.participant.id"], "did:web:conector.example.org:acme-labs")
+        self.assertEqual(props["bitds.public.proxy"], "external")
+        # Y se puede pasar a Caddy o a HTTP.
+        self.generar("--force", "--https", host="1.2.3.4")
+        props = propiedades.leer(Path(self.dir.name) / "provider_config_secret.properties")
+        self.assertEqual(props["bitds.public.proxy"], "caddy")
+        self.assertEqual(props["bitds.proxy.target"], "")
+        self.generar("--force", "--no-https", host="1.2.3.4")
+        props = propiedades.leer(Path(self.dir.name) / "provider_config_secret.properties")
+        self.assertEqual(props["bitds.public.url"], "")
+        self.assertEqual(props["edc.iam.did.web.use.https"], "false")
+
+    def test_despliegue_nuevo_exige_elegir_modo(self):
+        with self.assertRaises(SystemExit) as error:
+            self.generar()
+        self.assertIn("--no-https", str(error.exception))
+        self.assertFalse((Path(self.dir.name) / "provider_config_secret.properties").exists())
+
+    def test_http_se_recuerda_al_regenerar(self):
+        # Un despliegue que ya existe no obliga a repetir el modo: se queda el que tiene.
+        self.generar_http()
+        self.generar("--force")
+        props = propiedades.leer(Path(self.dir.name) / "provider_config_secret.properties")
+        self.assertEqual(props["edc.iam.did.web.use.https"], "false")
+
     def test_regenerar_conserva_secretos(self):
         # Van atados al volumen de postgres, al vault y al alta en el IdentityHub.
-        self.generar()
+        self.generar_http()
         d = Path(self.dir.name)
         propiedades.actualizar(d / "provider_config_secret.properties",
                                 {"bitds.sts.client.secret": "secreto-sts"})
@@ -204,7 +488,7 @@ class GenerateCompleto(unittest.TestCase):
                             despues["web.http.management.auth.key"])
 
     def test_regenerar_mantiene_puertos(self):
-        self.generar("--port-base", "18400")
+        self.generar_http("--port-base", "18400")
         self.generar("--force")
         texto = (Path(self.dir.name) / "provider_config_secret.properties").read_text()
         self.assertIn("web.http.port=18401\n", texto)
@@ -218,3 +502,34 @@ class GenerateCompleto(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ComprobarDid(unittest.TestCase):
+    """La comprobacion final de `up`: que en la URL se sirva el documento de nuestro DID."""
+
+    DID = "did:web:conector.example.org:acme"
+    URL = "https://conector.example.org/acme/did.json"
+
+    def responder(self, cuerpo: bytes):
+        respuesta = mock.MagicMock()
+        respuesta.__enter__.return_value.read.return_value = cuerpo
+        return mock.patch.object(up.urllib.request, "urlopen", return_value=respuesta)
+
+    def test_did_correcto(self):
+        with self.responder(json.dumps({"id": self.DID}).encode()):
+            self.assertIsNone(up.leer_did(self.URL, self.DID))
+
+    def test_otro_did(self):
+        # Lo que pasa si el proxy no conserva la cabecera Host.
+        with self.responder(json.dumps({"id": "did:web:localhost%3A18014:acme"}).encode()):
+            self.assertIn("not 'did:web:conector.example.org:acme'",
+                          up.leer_did(self.URL, self.DID))
+
+    def test_no_es_json(self):
+        with self.responder(b"<html>nginx</html>"):
+            self.assertEqual(up.leer_did(self.URL, self.DID), "the answer is not a DID document")
+
+    def test_error_http(self):
+        error = up.urllib.error.HTTPError(self.URL, 404, "Not Found", {}, None)
+        with mock.patch.object(up.urllib.request, "urlopen", side_effect=error):
+            self.assertEqual(up.leer_did(self.URL, self.DID), "HTTP 404")

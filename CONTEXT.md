@@ -36,6 +36,32 @@
 >   y corre con el uid/gid del host para que `vault/keys/init.txt` sea suyo.
 > - El conector solo monta `keys/` (claves EDR), no el directorio entero: ahi
 >   estan tambien la clave de desellado y el root token del vault.
+> - `--https` (se recuerda al regenerar, como la base de puertos): DID
+>   `did:web:<dominio>:<name>` sin puerto, `use.https=true` en conector e IH,
+>   y un servicio `caddy` (plantillas `Caddyfile` y `caddy-service.yml.tmpl`,
+>   que se anade al final del compose) que termina TLS con Let's Encrypt en
+>   80/443 y enruta por ruta: `/<name>/did.json`, `/api/credentials/*` -> IH;
+>   `/protocol/*`, `/public/*` -> conector. Caddy conserva el Host, que es lo
+>   que usa el IH para saber que DID servir. Con una IP en `--host` el dominio
+>   es `<ip-con-guiones>.sslip.io`. Hace falta porque `use.https` es global:
+>   un dataspace en https (staging.bitds.eu) no puede resolver DIDs http.
+> - `--url https://dominio[:puerto]` (excluyente con `--https`): HTTPS con un
+>   proxy del usuario. Mismo DID y endpoints que con Caddy, pero sin Caddy;
+>   `generate` comprueba el DNS e imprime las rutas, y `up` comprueba que el
+>   did.json sirve nuestro DID (si no, el proxy pierde el Host). El modo se
+>   guarda en el properties del conector (EDC ignora estas claves):
+>   `bitds.public.url`, `bitds.public.proxy` (caddy | external) y
+>   `bitds.proxy.target` (el `--host`, adonde reenvia el proxy).
+> - `--url` admite ruta (`https://dominio/algo`) para compartir dominio. La
+>   ruta entra en el DID (`did:web:dominio:algo:<name>`) y los servicios ya
+>   escuchan con ella (`web.http.protocol.path`, `web.http.public.path`, y
+>   `web.http.credentials.path` del IH), asi que el proxy reenvia sin
+>   reescribir. No puede quitarla: el DID service del IH (path `/`) saca el DID
+>   del Host y de la ruta que recibe. Con `--https` no hay ruta.
+> - HTTP ya no es el modo por defecto: un despliegue nuevo exige `--https`,
+>   `--url` o `--no-https` (este solo para pruebas en local), porque el
+>   dataspace va por HTTPS y un conector HTTP arranca bien pero recibe 401.
+>   Al regenerar se mantiene el modo que haya, para no cambiar el DID.
 > - Pendiente: credenciales (MembershipCredential del issuer y
 >   `edc.iam.trustedissuer.*`). Sin ellas el conector arranca y DCP funciona
 >   hasta el final, pero las peticiones DSP se rechazan con 401
