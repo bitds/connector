@@ -11,7 +11,7 @@
 > - Un directorio = un participante con su propio stack: `db` (postgres con
 >   dos BDs: la del conector y `identityhub`, creada por `db-init.sql`),
 >   `vault` + `vault-init`, `identityhub`, `key-init` y `provider`.
-> - Imagenes fijadas a `dcp-ffdfe0c` (commit de `base-bit-ds`, rama
+> - Imagenes fijadas a `20261127` (antes `dcp-ffdfe0c`, commit de `base-bit-ds`, rama
 >   `identity-hub`) para conector e IdentityHub: tienen que ir a la par.
 > - `generate` ya no pide `--registry-url`, `--country`, `--entity-type` ni
 >   `--location`, y no escribe `claims.json` ni `vptoken.txt`.
@@ -62,6 +62,13 @@
 >   `--url` o `--no-https` (este solo para pruebas en local), porque el
 >   dataspace va por HTTPS y un conector HTTP arranca bien pero recibe 401.
 >   Al regenerar se mantiene el modo que haya, para no cambiar el DID.
+> - `--url` escribe `nginx-locations.conf` (plantilla con marcadores `__X__`, no
+>   `str.format`: nginx usa llaves): solo los `location`, para un `include` en el
+>   `server` del usuario. `$http_host` y no `$host`, que quita el puerto del Host.
+>   Se borra al pasar a otro modo.
+> - `--portal-ip` (se recuerda en `bitds.portal.ip`; `--no-portal-ip` lo quita):
+>   publica la Identity API por el proxy solo para esas IPs. Caddy: `@portal` con
+>   `remote_ip`; nginx: la location activa con `allow`. Exige `--https` o `--url`.
 > - Pendiente: credenciales (MembershipCredential del issuer y
 >   `edc.iam.trustedissuer.*`). Sin ellas el conector arranca y DCP funciona
 >   hasta el final, pero las peticiones DSP se rechazan con 401
@@ -154,8 +161,8 @@ Detalles que importan:
 - Si ya hay un despliegue, avisa y pide confirmacion explicita ('yes'). Solo
   cambia la API key de management; password de BD, token del vault, clave del
   super-user y secret del STS se conservan. Sin TTY aborta salvo `--force`.
-- Imagenes por defecto fijadas a `ghcr.io/bitds/provider-base:dcp-ffdfe0c` y
-  `ghcr.io/bitds/identity-hub:dcp-ffdfe0c`: tienen que ir a la par.
+- Imagenes por defecto fijadas a `ghcr.io/bitds/provider-base:20261127` y
+  `ghcr.io/bitds/identity-hub:20261127`: tienen que ir a la par.
 
 ### `up`
 La secuencia, en este orden:

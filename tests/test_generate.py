@@ -170,6 +170,16 @@ class Identidad(unittest.TestCase):
         self.assertEqual(did, "did:web:example.org%3A8443:a:b:acme")
         self.assertEqual(info.url_did(did, https=True), "https://example.org:8443/a/b/acme/did.json")
 
+    def test_url_interna(self):
+        # --url: el servidor es --host, no el dominio del proxy.
+        self.assertEqual(info.url_interna({"bitds.proxy.target": "203.0.113.10",
+                                           "edc.hostname": "example.org"}), "http://203.0.113.10")
+        # --https y --no-https: edc.hostname, que resuelve a este servidor.
+        self.assertEqual(info.url_interna({"bitds.proxy.target": "",
+                                           "edc.hostname": "1-2-3-4.sslip.io"}),
+                         "http://1-2-3-4.sslip.io")
+        self.assertEqual(info.url_interna({"edc.hostname": "203.0.113.10"}), "http://203.0.113.10")
+
     def test_prefijo(self):
         https = {"edc.iam.did.web.use.https": "true"}
         self.assertEqual(info.prefijo({**https, "bitds.public.url": "https://example.org/a/b"}), "/a/b")
@@ -299,6 +309,53 @@ class GenerateCompleto(unittest.TestCase):
                          f"https://{dominio}/api/credentials/v1/participants/acme-labs")
         self.assertEqual(servicios[1]["serviceEndpoint"], f"https://{dominio}/protocol")
 
+    def test_https_sin_portal_no_publica_la_identity_api(self):
+        self.generar_https()
+        caddyfile = (Path(self.dir.name) / "caddy" / "Caddyfile").read_text()
+        self.assertNotIn("/api/identity", caddyfile)
+        self.assertNotIn("18012", caddyfile)
+
+    def test_https_con_portal(self):
+        self.generar_https("--portal-ip", "198.51.100.7,198.51.100.0/24",
+                           "--portal-ip", "2001:db8::1")
+        d = Path(self.dir.name)
+        caddyfile = (d / "caddy" / "Caddyfile").read_text()
+        self.assertIn("\t@portal {\n\t\tpath /api/identity/*\n"
+                      "\t\tremote_ip 198.51.100.7 198.51.100.0/24 2001:db8::1\n\t}", caddyfile)
+        self.assertIn("handle @portal {\n\t\treverse_proxy identityhub:18012\n\t}", caddyfile)
+        # Antes del handle final: desde otra IP, /api/identity da 404.
+        self.assertLess(caddyfile.index("@portal"), caddyfile.index("respond 404"))
+        self.assertNotRegex(caddyfile, r"__[A-Z][A-Z_]+__")
+        props = propiedades.leer(d / "provider_config_secret.properties")
+        self.assertEqual(props["bitds.portal.ip"], "198.51.100.7,198.51.100.0/24,2001:db8::1")
+
+    def test_portal_se_recuerda_y_se_quita(self):
+        d = Path(self.dir.name)
+        props = d / "provider_config_secret.properties"
+        self.generar_https("--portal-ip", "198.51.100.7")
+        self.generar("--force", host="1.2.3.4")
+        self.assertEqual(propiedades.leer(props)["bitds.portal.ip"], "198.51.100.7")
+        self.assertIn("remote_ip 198.51.100.7", (d / "caddy" / "Caddyfile").read_text())
+        self.generar("--force", "--no-portal-ip", host="1.2.3.4")
+        self.assertEqual(propiedades.leer(props)["bitds.portal.ip"], "")
+        self.assertNotIn("/api/identity", (d / "caddy" / "Caddyfile").read_text())
+
+    def test_portal_sin_proxy(self):
+        with self.assertRaises(SystemExit) as error:
+            self.generar_http("--portal-ip", "198.51.100.7")
+        self.assertIn("--portal-ip needs --https or --url", str(error.exception))
+        # Pasar a --no-https con un portal guardado no falla: ya no hay proxy, se olvida.
+        self.generar_https("--portal-ip", "198.51.100.7")
+        self.generar("--force", "--no-https", host="1.2.3.4")
+        props = propiedades.leer(Path(self.dir.name) / "provider_config_secret.properties")
+        self.assertEqual(props["bitds.portal.ip"], "")
+
+    def test_portal_ip_invalida(self):
+        for valor in ("no-es-ip", "198.51.100.300", ","):
+            with self.subTest(valor=valor), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.generar_https("--portal-ip", valor)
+
     def test_https_con_dominio(self):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             cli.main(["generate", "--participant-id", "acme", "--host", "conector.example.org",
@@ -372,7 +429,11 @@ class GenerateCompleto(unittest.TestCase):
         self.assertEqual(props["web.http.protocol.path"], "/inferia/protocol")
         self.assertEqual(props["web.http.public.path"], "/inferia/public")
         self.assertEqual(ih["web.http.credentials.path"], "/inferia/api/credentials")
+        self.assertEqual(ih["web.http.identity.path"], "/inferia/api/identity")
         self.assertEqual(ih["web.http.did.path"], "/")
+        # `up` habla con la Identity API por su puerto, ya con la ruta.
+        api = identityhub.IdentityApi(ih["web.http.identity.port"], "k", ih["web.http.identity.path"])
+        self.assertEqual(api.base, f"http://127.0.0.1:{ih['web.http.identity.port']}/inferia/api/identity/v1alpha")
         self.assertEqual(props["edc.dsp.callback.address"], "https://example.org/inferia/protocol")
         self.assertEqual(props["edc.dataplane.api.public.baseurl"], "https://example.org/inferia/public")
         self.assertEqual(props["edc.dataplane.proxy.public.endpoint"],
@@ -392,6 +453,7 @@ class GenerateCompleto(unittest.TestCase):
         self.assertEqual(props["web.http.protocol.path"], "/protocol")
         self.assertEqual(props["web.http.public.path"], "/public")
         self.assertEqual(ih["web.http.credentials.path"], "/api/credentials")
+        self.assertEqual(ih["web.http.identity.path"], "/api/identity")
 
     def test_url_con_ruta_se_recuerda_al_regenerar(self):
         self.generar("--url", "https://example.org/inferia")
@@ -427,6 +489,55 @@ class GenerateCompleto(unittest.TestCase):
                               ("/public/*", "203.0.113.10:18101")):
             self.assertRegex(texto, rf"{ruta}.*{destino}")
         self.assertIn("Host header", texto)
+
+    def test_url_escribe_el_snippet_de_nginx(self):
+        self.generar("--url", "https://conector.example.org")
+        d = Path(self.dir.name)
+        nginx = (d / "nginx-locations.conf").read_text()
+        self.assertIn("location = /acme-labs/did.json {\n"
+                      "    proxy_pass http://203.0.113.10:18014;", nginx)
+        self.assertIn("location ^~ /api/credentials/ {\n"
+                      "    proxy_pass http://203.0.113.10:18013;", nginx)
+        self.assertIn("location ^~ /protocol/ {\n"
+                      "    proxy_pass http://203.0.113.10:18004;", nginx)
+        self.assertIn("location ^~ /public/ {\n"
+                      "    proxy_pass http://203.0.113.10:18101;", nginx)
+        # $host quita el puerto: con --url dominio:puerto el IH buscaria otro DID.
+        self.assertIn("proxy_set_header Host $http_host;", nginx)
+        self.assertNotIn("Host $host", nginx)
+        # La Identity API va comentada: solo si la usa el portal, y restringida.
+        self.assertIn("#location ^~ /api/identity/ {", nginx)
+        self.assertIn("#    proxy_pass http://203.0.113.10:18012;", nginx)
+        self.assertIn(f"include {d / 'nginx-locations.conf'};", nginx)
+        self.assertNotRegex(nginx, r"__[A-Z][A-Z_]+__")
+
+    def test_url_con_ruta_snippet_de_nginx_con_prefijo(self):
+        self.generar("--url", "https://example.org/inferia")
+        nginx = (Path(self.dir.name) / "nginx-locations.conf").read_text()
+        self.assertIn("location = /inferia/acme-labs/did.json {", nginx)
+        self.assertIn("location ^~ /inferia/api/credentials/ {", nginx)
+        self.assertIn("location ^~ /inferia/protocol/ {", nginx)
+        self.assertIn("location ^~ /inferia/public/ {", nginx)
+        self.assertIn("#location ^~ /inferia/api/identity/ {", nginx)
+        # Sin ruta tras el puerto: nginx reenvia la URI con el prefijo, sin quitarlo.
+        self.assertNotRegex(nginx, r"proxy_pass http://[^;]+:\d+/")
+        self.assertNotRegex(nginx, r"__[A-Z][A-Z_]+__")
+
+    def test_url_con_portal_activa_la_identity_api_en_nginx(self):
+        self.generar("--url", "https://example.org/inferia", "--portal-ip", "198.51.100.7,198.51.100.8")
+        nginx = (Path(self.dir.name) / "nginx-locations.conf").read_text()
+        self.assertIn("\nlocation ^~ /inferia/api/identity/ {\n"
+                      "    allow 198.51.100.7;\n    allow 198.51.100.8;\n    deny  all;\n"
+                      "    proxy_pass http://203.0.113.10:18012;\n", nginx)
+        self.assertNotIn("<portal-ip>", nginx)
+
+    def test_sin_url_no_hay_snippet_de_nginx(self):
+        d = Path(self.dir.name)
+        self.generar("--url", "https://conector.example.org")
+        self.assertTrue((d / "nginx-locations.conf").exists())
+        # Al pasar a otro modo se borra: apuntaria a un DID que ya no es el suyo.
+        self.generar("--force", "--no-https")
+        self.assertFalse((d / "nginx-locations.conf").exists())
 
     def test_url_sin_dns(self):
         with mock.patch.object(generate, "resuelve", lambda h: False), \
@@ -533,3 +644,84 @@ class ComprobarDid(unittest.TestCase):
         error = up.urllib.error.HTTPError(self.URL, 404, "Not Found", {}, None)
         with mock.patch.object(up.urllib.request, "urlopen", side_effect=error):
             self.assertEqual(up.leer_did(self.URL, self.DID), "HTTP 404")
+
+
+class Registro(unittest.TestCase):
+    """`up` registra al participante y guarda su secret del STS y su API key."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        anterior = os.getcwd()
+        os.chdir(self.dir.name)
+        self.addCleanup(os.chdir, anterior)
+        Path(info.PROPS_FILE).write_text(
+            "edc.participant.context.id=acme\n"
+            "edc.participant.id=did:web:example.org:acme\n"
+            "edc.dsp.callback.address=https://example.org/protocol\n"
+            "edc.iam.did.web.use.https=true\n"
+            "bitds.public.url=https://example.org\n")
+        Path(info.IH_PROPS_FILE).write_text(
+            "web.http.identity.port=18012\nedc.ih.api.superuser.key=su\n")
+        for parche in (mock.patch.object(identityhub, "esperar", lambda api, timeout: None),
+                       mock.patch.object(identityhub.ui, "ok", lambda *a: None),
+                       mock.patch.object(identityhub.ui, "warn", lambda *a: None)):
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    def api(self, get, post):
+        """get/post: {ruta: (codigo, respuesta)}. Devuelve la lista de llamadas POST."""
+        llamadas = []
+
+        def _post(_self, ruta, cuerpo):
+            llamadas.append(ruta)
+            return post[ruta]
+        for nombre, falso in (("get", lambda _self, ruta: get[ruta]), ("post", _post)):
+            parche = mock.patch.object(identityhub.IdentityApi, nombre, falso)
+            parche.start()
+            self.addCleanup(parche.stop)
+        return llamadas
+
+    def props(self):
+        return propiedades.leer(info.PROPS_FILE)
+
+    def test_alta_guarda_secret_y_clave(self):
+        llamadas = self.api({"/participants/acme": (404, None)},
+                            {"/participants": (200, {"clientSecret": "s3", "apiKey": "k1"})})
+        identityhub.registrar(1)
+        self.assertEqual(self.props()["bitds.sts.client.secret"], "s3")
+        self.assertEqual(self.props()["bitds.ih.participant.api.key"], "k1")
+        self.assertEqual(llamadas, ["/participants"])  # no regenera: ya la tiene
+
+    def test_ya_registrado_sin_clave_la_regenera(self):
+        propiedades.actualizar(info.PROPS_FILE, {"bitds.sts.client.secret": "s3"})
+        llamadas = self.api({"/participants/acme": (200, {})},
+                            {"/participants/acme/token": (200, {"raw": "k2"})})
+        identityhub.registrar(1)
+        self.assertEqual(self.props()["bitds.ih.participant.api.key"], "k2")
+        self.assertEqual(llamadas, ["/participants/acme/token"])
+
+    def test_token_como_cadena_json(self):
+        propiedades.actualizar(info.PROPS_FILE, {"bitds.sts.client.secret": "s3"})
+        self.api({"/participants/acme": (200, {})}, {"/participants/acme/token": (200, "k3")})
+        identityhub.registrar(1)
+        self.assertEqual(self.props()["bitds.ih.participant.api.key"], "k3")
+
+    def test_ya_registrado_con_clave_no_la_cambia(self):
+        propiedades.actualizar(info.PROPS_FILE, {"bitds.sts.client.secret": "s3",
+                                                 "bitds.ih.participant.api.key": "k1"})
+        llamadas = self.api({"/participants/acme": (200, {})}, {})
+        identityhub.registrar(1)
+        self.assertEqual(self.props()["bitds.ih.participant.api.key"], "k1")
+        self.assertEqual(llamadas, [])
+
+    def test_si_no_la_da_no_falla(self):
+        propiedades.actualizar(info.PROPS_FILE, {"bitds.sts.client.secret": "s3"})
+        self.api({"/participants/acme": (200, {})}, {"/participants/acme/token": (403, None)})
+        identityhub.registrar(1)  # el conector no la necesita: avisa y sigue
+        self.assertFalse(self.props().get("bitds.ih.participant.api.key"))
+
+    def test_regenerar_conserva_la_clave(self):
+        # generate no debe perderla: el front la tiene guardada.
+        self.assertEqual(generate.generar_secretos(
+            {"bitds.ih.participant.api.key": "k1"}, {})["ih_participant_key"], "k1")

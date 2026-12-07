@@ -32,6 +32,14 @@ def url_publica(props: dict) -> str | None:
     return props.get("bitds.public.url") or f"https://{props.get('edc.hostname', '?')}"
 
 
+def url_interna(props: dict) -> str:
+    """http://<este servidor>, sin puerto: por donde se llega a los puertos del bloque
+    (health, management, Identity API...) sin pasar por el proxy. Es el internal_url
+    del front. Con --url el dominio es del proxy, no de este servidor: se usa --host."""
+    servidor = props.get("bitds.proxy.target") or props.get("edc.hostname", "?")
+    return f"http://{servidor}"
+
+
 def proxy(props: dict) -> str | None:
     """'caddy' (--https), 'external' (--url) o None (HTTP)."""
     if not usa_https(props):
@@ -102,6 +110,7 @@ def resumen(estados: dict | None = None) -> None:
         ui.field("Connector", _pintar_estado(estados.get("provider")))
         ui.field("IdentityHub", _pintar_estado(estados.get("identityhub")))
     ui.field("Connector URL", url_publica(props) or f"http://{props.get('edc.hostname', '?')}")
+    ui.field("Internal URL", url_interna(props))
     ui.field("DID (ID de conexión)", did)
     ui.field("DID document", url_did(did, https) or "?")
     ui.field("HTTPS", {"caddy": ui.green("yes, Caddy (Let's Encrypt)"),
@@ -122,11 +131,23 @@ def resumen(estados: dict | None = None) -> None:
     ui.title("Credentials")
     ui.field("Management API key", props.get("web.http.management.auth.key", "?"))
     ui.field("Identity Hub API key", ih.get("edc.ih.api.superuser.key", "?"))
+    ui.field("Participant API key", props.get("bitds.ih.participant.api.key")
+             or ui.yellow("not saved yet, run `connector up`"))
     ui.field("Credential service", url_credential_service(props, ih))
-    # No pasa por el proxy: con --url el dominio es del proxy, no de este servidor.
-    servidor = props.get("bitds.proxy.target") or props.get("edc.hostname", "?")
-    ui.field("Identity API", f"http://{servidor}:"
-                             f"{ih.get('web.http.identity.port', '?')}/api/identity")
+    ruta_identity = ih.get("web.http.identity.path") or "/api/identity"
+    directa = f"{url_interna(props)}:{ih.get('web.http.identity.port', '?')}{ruta_identity}"
+    portal = props.get("bitds.portal.ip", "").replace(",", ", ")
+    if proxy(props) == "caddy" and portal:
+        # Caddy la publica solo para el portal (--portal-ip): es el ih_url del portal.
+        ui.field("Identity API", f"{url_publica(props)}/api/identity " + ui.dim(f"(only from {portal})"))
+        ui.field("Identity API direct", directa)
+    elif proxy(props) == "external":
+        # Lo que va en el ih_url del portal, si el proxy publica esta ruta (ver generate).
+        nota = f"(only from {portal}, if your proxy routes it)" if portal else "(if your proxy routes it)"
+        ui.field("Identity API", f"{url_publica(props)}/api/identity " + ui.dim(nota))
+        ui.field("Identity API direct", directa)
+    else:
+        ui.field("Identity API", directa)
 
 
 def run(args=None) -> None:

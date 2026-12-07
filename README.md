@@ -7,245 +7,198 @@ The participant uses **DCP** (Decentralized Claims Protocol): its identity is a 
 | Service | What it is |
 |---|---|
 | `provider` | the EDC connector |
-| `identityhub` | DID document, Credential Service and STS of the participant |
-| `vault` + `vault-init` | HashiCorp Vault holding the IdentityHub keys and secrets, kept unsealed by `vault-init` (also after a reboot) |
+| `identityhub` | DID document, Credential Service, STS and Identity API of the participant |
+| `vault` + `vault-init` | HashiCorp Vault with the IdentityHub keys, kept unsealed by `vault-init` (also after a reboot) |
 | `db` | PostgreSQL for the connector and the IdentityHub |
-| `key-init` | creates the Ed25519 key pair the connector signs its EDR tokens with |
+| `key-init` | creates the Ed25519 key pair for the connector's EDR tokens |
 | `caddy` | only with `--https`: HTTPS with a Let's Encrypt certificate |
 
-The tool ships as a single **zipapp** with no third-party dependencies. No `pip`, virtualenv or root needed to run it.
+The tool is a single **zipapp** with no dependencies: no `pip`, virtualenv or root needed.
 
 ## Requirements
 
 - Docker with the Compose plugin (`docker compose`)
 - Python 3.10 or newer
+- From the dataspace authority: the **issuer DID** and the **IP of the dataspace portal**
 
 ## Quick start
 
-The DCP version is published as a **pre-release**, so it is downloaded by its tag: `releases/latest` still points to the previous version, without DCP.
+The DCP version is a **pre-release**, so download it by its tag (`releases/latest` is still the version without DCP):
 
 ```bash
-# Download and verify
-curl -LO https://github.com/bitds/connector/releases/download/v0.2.0-dcp.2/connector.pyz
-curl -LO https://github.com/bitds/connector/releases/download/v0.2.0-dcp.2/connector.pyz.sha256
+curl -LO https://github.com/bitds/connector/releases/download/v0.2.0-dcp.6/connector.pyz
+curl -LO https://github.com/bitds/connector/releases/download/v0.2.0-dcp.6/connector.pyz.sha256
 sha256sum -c connector.pyz.sha256
-
-# Install
-chmod +x connector.pyz
 sudo install -m 755 connector.pyz /usr/local/bin/connector
-connector --version   # connector 0.2.0-dcp.2
 
-# Create the deployment directory and deploy
 mkdir ~/connector && cd ~/connector
 connector generate --participant-id inferia --host 203.0.113.10 \
-  --issuer-did did:web:issuer.example.org:issuer --https
+  --issuer-did did:web:issuer.example.org:issuer --portal-ip 198.51.100.7 \
+  --url https://connector.inferia.com
+# configure your reverse proxy with the routes generate prints (nginx: nginx-locations.conf)
 connector up
 ```
 
-`--https` publishes the connector over HTTPS with a Let's Encrypt certificate, which is what the dataspace expects: it needs ports 80 and 443 free (see [HTTPS](#https)). If you already have a reverse proxy, use `--url` instead (see [Your own proxy](#your-own-proxy---url)). One of the two is required; plain HTTP (`--no-https`) is only for local tests.
+`--url` is the public HTTPS address of your reverse proxy, and `--host` is where the proxy forwards to (see [Your own proxy](#your-own-proxy---url)). Without a proxy, use `--https` instead of `--url`: the tool deploys Caddy with a Let's Encrypt certificate (see [HTTPS with Caddy](#https-with-caddy---https)).
 
-`up` starts vault and the IdentityHub, **registers the participant in its IdentityHub**, and only then starts the connector, because the connector needs the STS client secret the IdentityHub returns at registration. It finishes by printing the participant **DID**.
+`up` starts vault and the IdentityHub, registers the participant in it, starts the connector and prints the participant's **DID**. Then register the participant in the dataspace portal with the values from `connector info` (see [Dataspace portal](#dataspace-portal)).
 
-> **The current directory is the deployment.** Every command reads and writes the directory it is run from: the tool takes no path argument. If you don't install it system-wide, call it by its path from inside the deployment directory (`~/downloads/connector.pyz generate ...`), never from the directory holding the `.pyz`.
+> **The current directory is the deployment.** Every command reads and writes the directory it is run from. If you call the `.pyz` by its path, do it from inside the deployment directory.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `generate` | Writes the configuration files into the current directory |
-| `up` | Pulls the images, starts the stack, registers the participant and waits until the connector is actually running |
-| `info` | Prints DID, ports, keys, the Credential Service and Identity API URLs, and the state of the connector and the IdentityHub |
+| `generate` | Writes the configuration into the current directory |
+| `up` | Pulls the images, starts the stack, registers the participant and waits until the connector is really running |
+| `info` | Prints the DID, URLs, ports, keys and the state of the services |
 
-Run `connector <command> --help` for all options.
-
-### `generate` options
+`generate` options (`connector generate --help` for all):
 
 | Option | Description |
 |---|---|
-| `--participant-id` | Short participant name, e.g. `inferia`: 1-32 lowercase letters, digits or hyphens |
-| `--host` | Public IP or domain of this server (loopback addresses are rejected) |
-| `--issuer-did` | DID of the trusted issuer of `MembershipCredential` (ask the dataspace authority) |
-| `--https` | Serve the DID, DSP and data plane over HTTPS with a Caddy container (see [HTTPS](#https)) |
-| `--url` | Public HTTPS URL of the connector, when you already have your own reverse proxy, optionally with a path (see [Your own proxy](#your-own-proxy---url)) |
-| `--no-https` | Plain HTTP, only for local tests: such a connector cannot join an HTTPS dataspace |
+| `--participant-id` | Short name, e.g. `inferia`: 1-32 lowercase letters, digits or hyphens |
+| `--host` | Public IP or domain of this server |
+| `--issuer-did` | DID of the trusted issuer of `MembershipCredential` |
+| `--portal-ip` | IP of the dataspace portal, the only one allowed to reach the Identity API. Repeatable or comma-separated, ranges allowed |
+| `--https` | HTTPS with a Caddy container (see [HTTPS with Caddy](#https-with-caddy---https)) |
+| `--url` | HTTPS through your own reverse proxy (see [Your own proxy](#your-own-proxy---url)) |
+| `--no-https` | Plain HTTP, only for local tests: it cannot join the dataspace |
 | `--port-base` | Port block base. Default: the one already deployed here, or the first free block |
-| `--image` | Connector image. Default: `ghcr.io/bitds/provider-base:dcp-ffdfe0c` |
-| `--ih-image` | IdentityHub image. Default: `ghcr.io/bitds/identity-hub:dcp-ffdfe0c` |
+| `--image`, `--ih-image` | Connector and IdentityHub images. Default: `ghcr.io/bitds/provider-base:20261127` and `ghcr.io/bitds/identity-hub:20261127` |
 | `--force` | Regenerate without asking |
 
-A new deployment needs exactly one of `--https`, `--url` or `--no-https`. When you regenerate, the current one is kept unless you pass another.
+A new deployment needs one of `--https`, `--url` or `--no-https`. When you regenerate, the mode and `--portal-ip` are kept unless you pass others.
 
-The DID is `did:web:<domain>:<participant-id>`, and its document is served at `https://<domain>/<participant-id>/did.json`. With `--no-https` it is `did:web:<host>%3A<did port>:<participant-id>`, served at `http://<host>:<did port>/<participant-id>/did.json`.
+## HTTPS
 
-### HTTPS
+The dataspace resolves DIDs over HTTPS, so the participant needs a valid certificate in front. Its DID is `did:web:<domain>:<participant-id>`, served at `https://<domain>/<participant-id>/did.json`. The domain is part of the DID: **changing the domain or the mode changes the identity of the participant.**
 
-Every participant of a dataspace resolves `did:web` DIDs the same way, over HTTP or over HTTPS (`edc.iam.did.web.use.https`), so your connector has to match the dataspace. If the dataspace uses HTTPS there are two ways:
+### HTTPS with Caddy (`--https`)
 
-- `--https`: the tool deploys a Caddy container that gets the certificate by itself. Simplest when the server has nothing on ports 80 and 443.
-- `--url https://...`: you already have a reverse proxy with TLS (nginx, Traefik, a load balancer...), and the tool only configures the connector for that URL. See [Your own proxy](#your-own-proxy---url).
+For a server with nothing on ports 80 and 443. A Caddy container gets and renews a Let's Encrypt certificate and routes each path to the IdentityHub or the connector.
 
-With `--https`:
-
-```bash
-connector generate --participant-id inferia --host 203.0.113.10 \
-  --issuer-did did:web:issuer.example.org:issuer --https
-connector up
-```
-
-- A [Caddy](https://caddyserver.com) container is added to the stack. It gets a **Let's Encrypt** certificate on its own, renews it, and forwards the DID document, the Credential Service, DSP and the data plane to the IdentityHub and the connector.
-- **Domain:** if `--host` is a domain, that is the one used; point it to this server first. If it is an IP, no domain is needed: the tool uses `<ip-with-dashes>.sslip.io` (`203-0-113-10.sslip.io`), a public DNS name that resolves to that IP. The IP has to be public.
-- **Ports 80 and 443** must be free on the server and open to the internet: Let's Encrypt checks port 80 before issuing the certificate. The Management and Identity API stay on their own ports, over HTTP.
-- **One HTTPS deployment per server.** Ports 80 and 443 belong to the Caddy of that deployment, so a second participant with `--https` on the same server is rejected by `generate`.
-- The block ports of DSP, the data plane, the Credential Service and the DID document are still published over plain HTTP. Nobody needs them once Caddy is in front: close them in the firewall.
-- Certificates are kept in `caddy/data/`, so `docker compose down -v` does not erase them.
-- At the end, `up` fetches the DID document over HTTPS. If that check fails but the URL works from another machine, the server just cannot reach its own public address, which is common behind a router.
-- The domain is part of the DID: changing `--host` or switching `--https` on or off changes the identity of the participant.
+- **Domain:** a domain in `--host` is used as is (point it to this server first). With an IP, the tool uses `<ip-with-dashes>.sslip.io` (`203-0-113-10.sslip.io`), which resolves to that IP. The IP has to be public.
+- **Ports 80 and 443** must be free and open to the internet. Only one `--https` deployment per server.
+- Certificates live in `caddy/data/` and survive `docker compose down -v`.
 
 ### Your own proxy (`--url`)
 
-If a reverse proxy with a valid certificate is already in front of this server, pass its public URL:
+If a reverse proxy with TLS is already in front of this server, pass its public URL `--host` is where the proxy forwards to:
 
 ```bash
 connector generate --participant-id inferia --host 203.0.113.10 \
-  --issuer-did did:web:issuer.example.org:issuer --url https://connector.inferia.com
-connector up
+  --issuer-did did:web:issuer.example.org:issuer --portal-ip 198.51.100.7 \
+  --url https://connector.inferia.com
 ```
 
-- The URL is `https://` and the domain. A port other than 443 is allowed (`https://connector.inferia.com:8443`) and becomes part of the DID. It can also have a path, to share a domain (see [Under a path](#under-a-path)).
-- `generate` checks that the domain exists in DNS, configures the connector and the IdentityHub with that URL, and prints the routes your proxy needs. `--host` is the address the proxy forwards to:
+`generate` prints the routes your proxy needs:
 
-  | Path | Forward to |
-  |---|---|
-  | `/<participant-id>/did.json` | `<host>:<IH DID port>` (18014) |
-  | `/api/credentials/*` | `<host>:<IH credentials port>` (18013) |
-  | `/protocol/*` | `<host>:<protocol port>` (18004) |
-  | `/public/*` | `<host>:<public port>` (18101) |
+| Path | Forward to |
+|---|---|
+| `/<participant-id>/did.json` | `<host>:18014` (IdentityHub DID) |
+| `/api/credentials/*` | `<host>:18013` (Credential Service) |
+| `/protocol/*` | `<host>:18004` (DSP) |
+| `/public/*` | `<host>:18101` (data plane) |
+| `/api/identity/*` | `<host>:18012` (Identity API), **only from the portal's IP** |
 
-- The proxy must **keep the original `Host` header**: the IdentityHub uses it to know which DID to serve. If it rewrites it, the URL answers but with the wrong DID, or with a 404.
-- At the end, `up` fetches the DID document over HTTPS and checks the certificate and that the document is the one of this participant. If it fails, it prints these routes again. As with `--https`, the check can fail from the server itself and still work from outside.
-- No Caddy is deployed and ports 80 and 443 are not touched, so several participants can share a server, each one behind its own URL.
-- The URL is remembered when you regenerate. Changing it, or switching to `--https` or `--no-https`, changes the identity of the participant.
+- Forward the paths **unchanged** and **keep the original `Host` header** (with its port): the IdentityHub uses it to know which DID to serve.
+- `up` checks at the end that the DID document is served correctly. The check can fail from the server itself and still work from outside, if the server cannot reach its own public address.
 
-For example, with nginx:
+**With nginx**, use the `nginx-locations.conf` that `generate` writes: the routes above with your real ports, already restricted to the portal. Include it in your HTTPS `server` block and reload:
 
 ```nginx
 server {
     listen 443 ssl;
     server_name connector.inferia.com;
     # ssl_certificate ... / ssl_certificate_key ...
-
-    proxy_set_header Host $host;   # keep the original Host
-
-    location = /inferia/did.json { proxy_pass http://203.0.113.10:18014; }
-    location /api/credentials/   { proxy_pass http://203.0.113.10:18013; }
-    location /protocol/          { proxy_pass http://203.0.113.10:18004; }
-    location /public/            { proxy_pass http://203.0.113.10:18101; }
+    include /home/user/connector/nginx-locations.conf;
 }
 ```
 
-#### Under a path
+It is rewritten by every `generate`: do not edit it.
 
-Without a path, every participant needs its own domain or subdomain, because all of them use `/protocol`, `/public` and `/api/credentials`. With a path, several participants can share one domain:
+**Under a path.** To share a domain among several participants, give the URL a path: `--url https://example.org/inferia`. The path goes into the DID (`did:web:example.org:inferia:inferia`) and in front of every route (`/inferia/protocol/*`...). The services already listen with it, so the proxy must **not strip the prefix**. `nginx-locations.conf` already includes it.
 
-```bash
-connector generate --participant-id inferia --host 203.0.113.10 \
-  --issuer-did did:web:issuer.example.org:issuer --url https://example.org/inferia
-```
+## Dataspace portal
 
-- The path is part of the DID: `did:web:example.org:inferia:inferia`, served at `https://example.org/inferia/inferia/did.json`. Each part of the path is lowercase letters, digits and hyphens.
-- The connector and the IdentityHub **already listen with the path** in front (`/inferia/protocol`, `/inferia/public`, `/inferia/api/credentials`), and the DSP, data plane and Credential Service URLs carry it.
-- So the proxy **forwards the paths as they are and must not strip the prefix**. The IdentityHub builds the DID from the path it receives, so without the prefix it would look for another DID.
+The dataspace portal manages the participant's credentials through its **Identity API**. That is the administration API of the IdentityHub, so it is published over HTTPS **only for `--portal-ip`**: Caddy answers 404 to any other IP, and `nginx-locations.conf` has `allow <portal-ip>; deny all;`. Give the portal's IPv4 address: Docker may hide the client's IPv6 address from Caddy.
 
-  | Path | Forward to |
-  |---|---|
-  | `/inferia/inferia/did.json` | `<host>:<IH DID port>` (18014) |
-  | `/inferia/api/credentials/*` | `<host>:<IH credentials port>` (18013) |
-  | `/inferia/protocol/*` | `<host>:<protocol port>` (18004) |
-  | `/inferia/public/*` | `<host>:<public port>` (18101) |
+In the portal, use from `connector info`:
 
-With nginx, `proxy_pass` **without** a trailing path, so the URI is passed unchanged:
+- **Identity API**: `https://<domain>[/<path>]/api/identity`
+- **Participant API key**: the key for this participant only. `up` saves it when it registers the participant.
+- **Participant name**: the `--participant-id`.
 
-```nginx
-location = /inferia/inferia/did.json { proxy_pass http://203.0.113.10:18014; }
-location /inferia/api/credentials/   { proxy_pass http://203.0.113.10:18013; }
-location /inferia/protocol/          { proxy_pass http://203.0.113.10:18004; }
-location /inferia/public/            { proxy_pass http://203.0.113.10:18101; }
-```
+Keep the **Identity Hub API key** (super-user) for yourself: it administers every participant in the IdentityHub.
 
-### Ports
+## Ports
 
-All ports come from one block: for base 18000 they are
+All ports come from one block. For base 18000:
 
-| Port | Use | Published |
-|---|---|---|
-| 18001 | connector HTTP | yes |
-| 18003 | connector Management API | yes |
-| 18004 | connector DSP protocol | yes |
-| 18101 | connector data plane (public) | yes |
-| 18013 | IdentityHub Credential Service | yes |
-| 18014 | IdentityHub DID document | yes |
-| 18012 | IdentityHub Identity API (administration) | yes |
+| Port | Use |
+|---|---|
+| 18001 | connector HTTP (health) |
+| 18003 | connector Management API |
+| 18004 | connector DSP |
+| 18101 | connector data plane |
+| 18012 | IdentityHub Identity API |
+| 18013 | IdentityHub Credential Service |
+| 18014 | IdentityHub DID document |
 
-If any of them is taken, the next base (+200) is tried. With an explicit `--port-base`, a busy port is an error. Vault, PostgreSQL and the IdentityHub STS are not published: they are only reachable inside the Compose network.
+If one is taken, the next base (+200) is tried. Vault, PostgreSQL and the STS are not published.
 
-The Identity API accepts the IdentityHub API key shown by `info`, which can administer every participant in the IdentityHub. Restrict its port with a firewall to the machines that need it.
 
-With `--no-https`, the DID port is part of the DID, so changing `--host` or `--port-base` changes the identity of the participant. With `--https` or `--url` the DID has no port, and with `--https` Caddy also publishes ports 80 and 443.
-
-### `info` example
+## `info`
 
 ```txt
 Participant
   Connector             running
   IdentityHub           running
-  Connector URL         https://203-0-113-10.sslip.io
-  DID (ID de conexión)  did:web:203-0-113-10.sslip.io:inferia
-  DID document          https://203-0-113-10.sslip.io/inferia/did.json
-  HTTPS                 yes, Caddy (Let's Encrypt)
-  DSP callback          https://203-0-113-10.sslip.io/protocol
+  Connector URL         https://connector.inferia.com
+  Internal URL          http://203.0.113.10
+  DID (ID de conexión)  did:web:connector.inferia.com:inferia
+  DID document          https://connector.inferia.com/inferia/did.json
+  HTTPS                 yes, your own proxy
+  DSP callback          https://connector.inferia.com/protocol
   Trusted issuer        did:web:issuer.example.org:issuer
   STS registered        yes
 
 Ports
-  HTTP port             18001
-  Management port       18003
-  Protocol port         18004
-  Public port           18101
-  IH credentials port   18013
-  IH DID port           18014
-  IH identity port      18012
+  ...
 
 Credentials
   Management API key    e38feddb...
   Identity Hub API key  c3VwZXItdXNlcg==.30zp...
-  Credential service    https://203-0-113-10.sslip.io/api/credentials
-  Identity API          http://203-0-113-10.sslip.io:18012/api/identity
+  Participant API key   aW5mZXJpYQ==.Xk2p...
+  Credential service    https://connector.inferia.com/api/credentials
+  Identity API          https://connector.inferia.com/api/identity (only from 198.51.100.7, if your proxy routes it)
+  Identity API direct   http://203.0.113.10:18012/api/identity
 ```
+
+`Connector URL` is the address other participants use. `Internal URL` is this server without the proxy, for the Management API and health checks.
 
 ## Stopping, restarting and logs
 
-The deployment is a regular Compose project, so any `docker compose` command works from the deployment directory.
+The deployment is a regular Compose project: any `docker compose` command works from its directory.
 
-- `docker compose down` keeps the volumes, configuration and keys. Bring it back with `connector up` (not `docker compose up -d`) to get the readiness wait and diagnostics.
-- `docker compose down -v` **also deletes the database and the vault**: assets, contract definitions, policies, negotiations, and the participant in the IdentityHub with its keys and credentials. The next `connector up` registers the participant again, with new keys.
-- Running `generate` again in a used directory issues a new management API key and keeps every other secret (database password, vault token, IdentityHub super-user key, STS client secret), so the existing data keeps working. `up` recreates the containers whose configuration changed.
+- `docker compose down` keeps data, configuration and keys. Start again with `connector up`, which waits and diagnoses.
+- `docker compose down -v` **also deletes the database and the vault**: assets, contracts, negotiations, and the participant's keys and credentials in the IdentityHub. The next `up` registers it again, with new keys.
+- Running `generate` again issues a new Management API key and keeps every other secret, so the existing data keeps working.
+
+After a reboot everything comes back by itself if Docker starts on boot (`sudo systemctl enable docker`).
 
 ## Files in the deployment directory
 
 ```
-provider_config_secret.properties     connector configuration (mode 600)      ← generate (+ STS secret by up)
-identityhub_config_secret.properties  IdentityHub configuration (mode 600)    ← generate
-docker-compose.yml                    the stack                               ← generate
-db-init.sql                           creates the IdentityHub database        ← generate
-vault/config/vault.hcl                vault configuration                     ← generate
-vault/vault-init.sh                   initializes vault and keeps it unsealed ← generate
-caddy/Caddyfile                       HTTPS proxy (only with --https)         ← generate
-caddy/data/                           Let's Encrypt certificates (Caddy)      ← generate (filled by up)
-vault/keys/init.txt                   vault unseal key and root token (600)   ← up
-keys/ed25519_private.pem              EDR token private key (600, root)       ← up
-keys/ed25519_public.pem               EDR token public key                    ← up
+provider_config_secret.properties     connector configuration (600)
+identityhub_config_secret.properties  IdentityHub configuration (600)
+docker-compose.yml                    the stack
+db-init.sql, vault/                   database and vault setup
+caddy/                                Caddyfile and certificates (only with --https)
+nginx-locations.conf                  routes for your nginx (only with --url)
+vault/keys/init.txt                   vault unseal key and root token (600)
+keys/                                 EDR token key pair
 ```
 
-**After a reboot of the server** everything comes back by itself, as long as Docker starts on boot (`sudo systemctl enable docker`). Vault always starts sealed, so `vault-init` does not exit like `key-init`: it stays running and unseals vault every time it comes back sealed. That is why `docker compose ps` shows it as `running (healthy)`.
-
-**Back up `vault/keys/init.txt`.** Vault starts sealed every time and this file is the only way to unseal it: without it, the keys of the participant in the IdentityHub are lost. The connector container only mounts `keys/`, never the vault keys.
+**Back up `vault/keys/init.txt`.** Vault starts sealed and this file is the only way to unseal it without it, the participant's keys in the IdentityHub are lost.

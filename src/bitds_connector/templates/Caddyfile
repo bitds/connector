@@ -19,6 +19,7 @@ __DOMAIN__ {
 	handle /public/* {
 		reverse_proxy provider:__PUBLIC__
 	}
+__PORTAL__
 	handle {
 		respond 404
 	}

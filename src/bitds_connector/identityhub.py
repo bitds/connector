@@ -16,8 +16,9 @@ from bitds_connector import info, propiedades, stack, ui
 class IdentityApi:
     """La Identity API, como super-user. Solo escucha en 127.0.0.1."""
 
-    def __init__(self, puerto: str, clave: str):
-        self.base = f"http://127.0.0.1:{puerto}/api/identity/v1alpha"
+    def __init__(self, puerto: str, clave: str, ruta: str = "/api/identity"):
+        # Con ruta en --url la Identity API escucha con el prefijo (/algo/api/identity).
+        self.base = f"http://127.0.0.1:{puerto}{ruta}/v1alpha"
         self.clave = clave
 
     def get(self, ruta: str) -> tuple[int, dict | None]:
@@ -100,12 +101,43 @@ def manifiesto(props: dict, ih: dict) -> dict:
     }
 
 
+CLAVE_PARTICIPANTE = "bitds.ih.participant.api.key"
+
+
+def _token(respuesta) -> str | None:
+    """El token que devuelve POST /participants/{id}/token: texto, o JSON con el token."""
+    if isinstance(respuesta, str):
+        return respuesta.strip() or None
+    if isinstance(respuesta, dict):
+        valor = respuesta.get("apiKey") or respuesta.get("raw")
+        return valor.strip() if isinstance(valor, str) and valor.strip() else None
+    return None
+
+
+def regenerar_clave(api: IdentityApi, contexto: str) -> None:
+    """Para un participante dado de alta antes de que se guardara su API key.
+
+    El IdentityHub solo la entrega en el alta. Con la del super-user se pide una
+    nueva, que invalida la anterior: por eso solo se hace si no hay ninguna guardada.
+    """
+    codigo, respuesta = api.post(f"/participants/{contexto}/token", None)
+    clave = _token(respuesta) if 200 <= codigo < 300 else None
+    if not clave:
+        # No impide arrancar: el conector no la usa. Solo hace falta para el front.
+        ui.warn(f"Could not get the participant API key from the IdentityHub (HTTP {codigo}). "
+                "The connector works without it; run `connector up` again to retry.")
+        return
+    propiedades.actualizar(info.PROPS_FILE, {CLAVE_PARTICIPANTE: clave})
+    ui.ok(f"Participant API key of '{contexto}' saved (the previous one, if any, no longer works).")
+
+
 def registrar(timeout: int) -> None:
-    """Da de alta al participante si aun no existe y guarda su secret del STS."""
+    """Da de alta al participante si aun no existe y guarda su secret del STS y su API key."""
     props = propiedades.leer(info.PROPS_FILE)
     ih = propiedades.leer(info.IH_PROPS_FILE)
     contexto = props["edc.participant.context.id"]
-    api = IdentityApi(ih["web.http.identity.port"], ih["edc.ih.api.superuser.key"])
+    api = IdentityApi(ih["web.http.identity.port"], ih["edc.ih.api.superuser.key"],
+                      ih.get("web.http.identity.path") or "/api/identity")
 
     esperar(api, timeout)
 
@@ -118,6 +150,8 @@ def registrar(timeout: int) -> None:
                     "over with\n`docker compose down -v` (this ERASES the connector and "
                     "IdentityHub data).")
         ui.ok(f"Participant '{contexto}' already registered in the IdentityHub.")
+        if not props.get(CLAVE_PARTICIPANTE):
+            regenerar_clave(api, contexto)
         return
 
     codigo, respuesta = api.post("/participants", manifiesto(props, ih))
@@ -126,5 +160,11 @@ def registrar(timeout: int) -> None:
         stack.abortar_con_logs(f"Registering the participant in the IdentityHub failed "
                                f"(HTTP {codigo}): {json.dumps(respuesta)[:300]}", "identityhub")
 
-    propiedades.actualizar(info.PROPS_FILE, {"bitds.sts.client.secret": secreto})
+    cambios = {"bitds.sts.client.secret": secreto}
+    clave = _token(respuesta)
+    if clave:
+        cambios[CLAVE_PARTICIPANTE] = clave
+    propiedades.actualizar(info.PROPS_FILE, cambios)
     ui.ok(f"Participant '{contexto}' registered in the IdentityHub.")
+    if not clave:
+        regenerar_clave(api, contexto)

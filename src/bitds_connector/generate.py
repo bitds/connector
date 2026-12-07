@@ -13,7 +13,7 @@ import secrets
 import socket
 import sys
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
 
@@ -35,6 +35,9 @@ PUERTOS_HTTPS = (80, 443)
 # Quien termina el TLS delante del participante (bitds.public.proxy).
 CADDY = "caddy"        # --https: el Caddy de este stack
 EXTERNO = "external"   # --url: un proxy del usuario, que la herramienta no toca
+
+# --url: las rutas para el nginx del usuario, listas para un `include`.
+NGINX_FILE = "nginx-locations.conf"
 
 PROG = "connector"
 SUPER_USER = "super-user"
@@ -68,6 +71,8 @@ class Participante:
     # Solo --url lleva ruta.
     publico: str | None = None
     proxy: str | None = None
+    # IPs o rangos del portal del dataspace: solo ellas llegan a la Identity API por el proxy.
+    portal: list = field(default_factory=list)
 
     @property
     def https(self) -> bool:
@@ -139,6 +144,22 @@ def did_https(publico: str, nombre: str) -> str:
     return "did:web:" + ":".join(tramos)
 
 
+def ips_portal(valor: str) -> list[str]:
+    """--portal-ip: una IP o rango (CIDR), o varias separadas por comas. Normalizadas."""
+    ips = []
+    for trozo in filter(None, (t.strip() for t in valor.split(","))):
+        try:
+            red = ipaddress.ip_network(trozo, strict=False)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"'{trozo}' is not an IP address or range (e.g. 198.51.100.7 or 198.51.100.0/24).")
+        # Una sola IP sin /32 ni /128: asi se lee igual en info, en Caddy y en nginx.
+        ips.append(str(red.network_address) if red.num_addresses == 1 else str(red))
+    if not ips:
+        raise argparse.ArgumentTypeError("it needs at least one IP address.")
+    return ips
+
+
 def url_conector(valor: str) -> str:
     """--url: https://dominio[:puerto][/ruta]. Devuelve el host[:puerto][/ruta] normalizado.
 
@@ -208,6 +229,8 @@ def generar_secretos(previos: dict, ih_previos: dict) -> dict:
         "api_key": secrets.token_hex(32),
         "db_password": previos.get("edc.datasource.default.password") or secrets.token_hex(16),
         "sts_secret": previos.get("bitds.sts.client.secret", ""),
+        # Como el del STS, sale del alta: uno nuevo invalidaria el que ya tenga el front.
+        "ih_participant_key": previos.get("bitds.ih.participant.api.key", ""),
         "super_user_key": ih_previos.get("edc.ih.api.superuser.key") or clave_super_user(),
         "vault_token": ih_previos.get("edc.vault.hashicorp.token") or secrets.token_hex(24),
     }
@@ -323,6 +346,24 @@ def elegir_modo(args: argparse.Namespace, props: Path) -> tuple[str | None, str 
     return None, None
 
 
+def elegir_portal(args: argparse.Namespace, props: Path, proxy: str | None) -> list[str]:
+    """Las IPs del portal: las de --portal-ip, o las que ya hay aqui (--no-portal-ip las quita).
+
+    Se recuerdan como el modo, para que regenerar no cierre la ruta del portal sin avisar.
+    """
+    if args.portal_ip is None:
+        guardadas = propiedades.leer(props).get("bitds.portal.ip", "")
+        ips = [ip for ip in guardadas.split(",") if ip]
+    else:
+        ips = list(dict.fromkeys(ip for lista in args.portal_ip for ip in lista))
+    if ips and proxy is None:
+        if args.portal_ip:
+            ui.fail("--portal-ip needs --https or --url: without HTTPS there is no proxy to\n"
+                    "publish the Identity API through. Use its port directly instead.")
+        return []  # se paso a --no-https: no hay proxy en el que mantener la ruta
+    return ips
+
+
 # --- Ficheros ---
 
 def _desde_plantilla(destino: Path, plantilla: str, cambios: dict) -> None:
@@ -357,6 +398,7 @@ def escribir_conector(p: Participante, destino: Path) -> None:
         "edc.iam.sts.oauth.client.id": p.did,
         "edc.iam.sts.oauth.client.secret.alias": f"{p.nombre}-sts-client-secret",
         "bitds.sts.client.secret": p.secretos["sts_secret"],
+        "bitds.ih.participant.api.key": p.secretos["ih_participant_key"],
         "edc.iam.trustedissuer.issuerservice.id": p.issuer_did,
         # Vale para todos los did:web que resuelve: tiene que coincidir con el resto del dataspace.
         "edc.iam.did.web.use.https": str(p.https).lower(),
@@ -364,6 +406,8 @@ def escribir_conector(p: Participante, destino: Path) -> None:
         "bitds.public.proxy": p.proxy or "",
         # Adonde reenvia el proxy del usuario (--url): `up` lo usa al explicar un fallo.
         "bitds.proxy.target": p.host if p.proxy == EXTERNO else "",
+        # --portal-ip: quien llega a la Identity API por el proxy. Lo usan generate e info.
+        "bitds.portal.ip": ",".join(p.portal),
     })
 
 
@@ -373,6 +417,8 @@ def escribir_identityhub(p: Participante, destino: Path) -> None:
         "web.http.identity.port": p.puertos["ih_identity"],
         "web.http.credentials.port": p.puertos["ih_credentials"],
         "web.http.credentials.path": f"{p.prefijo}/api/credentials",
+        # Tambien la Identity API: si el proxy la publica (para el portal), sin reescribir.
+        "web.http.identity.path": f"{p.prefijo}/api/identity",
         "web.http.did.port": p.puertos["ih_did"],
         "web.http.sts.port": p.puertos["ih_sts"],
         "edc.ih.api.superuser.key": p.secretos["super_user_key"],
@@ -407,6 +453,12 @@ def escribir_stack(p: Participante, out: Path, image: str, ih_image: str) -> Non
         escribir_caddy(p, out)
     (out / "docker-compose.yml").write_text(compose)
 
+    if p.proxy == EXTERNO:
+        escribir_nginx(p, out)
+    else:
+        # Si se cambia de --url a otro modo, un snippet viejo apuntaria a otro DID.
+        (out / NGINX_FILE).unlink(missing_ok=True)
+
 
 def escribir_caddy(p: Participante, out: Path) -> None:
     # data/ y config/ se crean aqui para que el directorio sea del usuario, no de root.
@@ -417,9 +469,61 @@ def escribir_caddy(p: Participante, out: Path) -> None:
                             "__IH_DID__": p.puertos["ih_did"],
                             "__IH_CREDENTIALS__": p.puertos["ih_credentials"],
                             "__PROTOCOL__": p.puertos["protocol"],
-                            "__PUBLIC__": p.puertos["public"]}.items():
+                            "__PUBLIC__": p.puertos["public"],
+                            "__PORTAL__": caddy_portal(p)}.items():
         texto = texto.replace(marcador, str(valor))
     (out / "caddy" / "Caddyfile").write_text(texto)
+
+
+def caddy_portal(p: Participante) -> str:
+    """La ruta de la Identity API, solo desde las IPs del portal; sin --portal-ip, nada.
+
+    remote_ip mira quien abre la conexion: Docker conserva la IP de origen en IPv4.
+    Desde otra IP la ruta cae en el `handle` final y da 404.
+    """
+    if not p.portal:
+        return ""
+    return ("\t# Identity API, solo para el portal del dataspace (--portal-ip)\n"
+            "\t@portal {\n"
+            "\t\tpath /api/identity/*\n"
+            f"\t\tremote_ip {' '.join(p.portal)}\n"
+            "\t}\n"
+            "\thandle @portal {\n"
+            f"\t\treverse_proxy identityhub:{p.puertos['ih_identity']}\n"
+            "\t}")
+
+
+def escribir_nginx(p: Participante, out: Path) -> None:
+    """Las mismas rutas que imprime `generate` (info.rutas_proxy), como locations de nginx.
+
+    Solo los location: el server, el listen y los certificados son del usuario. Marcadores
+    __X__ y no str.format, porque nginx tambien usa llaves.
+    """
+    texto = (PLANTILLAS / "nginx-locations.conf").read_text()
+    for marcador, valor in {
+        "__NAME__": p.nombre, "__PUBLIC_URL__": p.url_publica, "__DID__": p.did,
+        "__SERVER_NAME__": urllib.parse.urlsplit(p.url_publica).hostname,
+        "__FILE__": out / NGINX_FILE,
+        "__PREFIX_NOTE__": f", with {p.prefijo} in front" if p.prefijo else "",
+        "__PREFIX__": p.prefijo, "__TARGET__": p.host,
+        "__IH_DID__": p.puertos["ih_did"], "__IH_CREDENTIALS__": p.puertos["ih_credentials"],
+        "__IH_IDENTITY__": p.puertos["ih_identity"],
+        "__PROTOCOL__": p.puertos["protocol"], "__PUBLIC__": p.puertos["public"],
+        "__IDENTITY__": nginx_identity(p),
+    }.items():
+        texto = texto.replace(marcador, str(valor))
+    (out / NGINX_FILE).write_text(texto)
+
+
+def nginx_identity(p: Participante) -> str:
+    """La location de la Identity API: activa con --portal-ip, comentada si no."""
+    allow = [f"    allow {ip};" for ip in p.portal] or ["    allow <portal-ip>;"]
+    lineas = [f"location ^~ {p.prefijo}/api/identity/ {{", *allow, "    deny  all;",
+              f"    proxy_pass http://{p.host}:{p.puertos['ih_identity']};",
+              "    proxy_set_header Host $http_host;", "}"]
+    if not p.portal:
+        lineas = ["#" + linea for linea in lineas]
+    return "\n".join(lineas)
 
 
 # --- Comando ---
@@ -430,8 +534,9 @@ def confirmar_sobrescritura(force: bool) -> None:
         + "\n"
         "If you continue:\n"
         "  - A NEW management API key is generated. The one you saved will stop working.\n"
-        "  - The database password, the vault token, the IdentityHub super-user key\n"
-        "    and the STS client secret are kept, so the existing data still works.\n"
+        "  - The database password, the vault token, the IdentityHub super-user key,\n"
+        "    the STS client secret and the participant API key are kept, so the\n"
+        "    existing data still works.\n"
         "  - Changing --host, --port-base, --https or --url changes the participant DID: the\n"
         "    participant would have to be registered again (`docker compose down -v`).\n",
         file=sys.stderr,
@@ -470,6 +575,15 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                            "reverse proxy in front of it (e.g. https://connector.example.org, "
                            "or https://example.org/connector to share a domain). "
                            "No Caddy is deployed: generate prints the routes your proxy needs.")
+    portal = p.add_mutually_exclusive_group()
+    portal.add_argument("--portal-ip", type=ips_portal, action="append", default=None,
+                        metavar="IP[,IP...]",
+                        help="IP address or range (CIDR) of the dataspace portal, if it manages this "
+                             "participant's credentials: the proxy publishes the Identity API over "
+                             "HTTPS only for it. Repeatable. Needs --https or --url; kept when "
+                             "regenerating.")
+    portal.add_argument("--no-portal-ip", dest="portal_ip", action="store_const", const=[],
+                        help="Stop publishing the Identity API through the proxy.")
     p.add_argument("--port-base", type=int, default=None,
                    help="Port block base. Defaults to the one already deployed here, "
                         "or the first free block on the server.")
@@ -491,6 +605,8 @@ def mostrar(p: Participante, args: argparse.Namespace, out: Path) -> None:
                                   f"did={p.puertos['ih_did']} "
                                   f"identity={p.puertos['ih_identity']}")
     ui.field("API key", p.secretos["api_key"])
+    if p.portal:
+        ui.field("Identity API", f"{p.url_publica}/api/identity (only from {', '.join(p.portal)})")
     if p.proxy == EXTERNO:
         ui.title(f"Configure your proxy for {p.url_publica}")
         rutas = info.rutas_proxy(p.nombre, p.host, p.puertos, p.prefijo)
@@ -501,6 +617,16 @@ def mostrar(p: Participante, args: argparse.Namespace, out: Path) -> None:
               "  `connector up` checks it at the end.")
         if p.prefijo:
             print(f"  Forward the paths as they are, with {p.prefijo} in front: do not strip it.")
+        if p.portal:
+            print(f"\n  For the dataspace portal, only from {', '.join(p.portal)} "
+                  "(it is the administration API):")
+        else:
+            print("\n  Optional, only if the dataspace portal manages this participant's credentials\n"
+                  "  (restrict it to the portal's IP, it is the administration API):")
+        ui.field(f"{p.prefijo}/api/identity/*", f"{p.host}:{p.puertos['ih_identity']}", ancho)
+        estado = "with the allowed IPs" if p.portal else "commented out, see --portal-ip"
+        print(f"\n  With nginx: {ui.cyan(NGINX_FILE)} has these routes ready to `include` in your\n"
+              f"  server block (the Identity API one {estado}).")
     print(f"\nNext step: {ui.cyan(PROG + ' up')}")
 
 
@@ -530,6 +656,7 @@ def run(args: argparse.Namespace) -> None:
         secretos=generar_secretos(propiedades.leer(props), propiedades.leer(ih_props)),
         publico=publico,
         proxy=proxy,
+        portal=elegir_portal(args, props, proxy),
     )
 
     escribir_conector(participante, props)

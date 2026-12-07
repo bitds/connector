@@ -123,6 +123,7 @@ def comprobar_did_https(timeout: int, intervalo: int = 5) -> None:
                    f"original Host header:\n{rutas}")
         if prefijo:
             consejo += f"\nForward them as they are, without stripping {prefijo}."
+        consejo += "\nWith nginx, `nginx-locations.conf` in this directory has them ready to include."
     ui.warn(f"Could not fetch the DID document at {url}: {fallo}.\n"
             "If it works from another machine, this server just cannot reach itself by its\n"
             f"public address and everything is fine. Otherwise {consejo}")
