@@ -36,6 +36,10 @@ PUERTOS_HTTPS = (80, 443)
 CADDY = "caddy"        # --https: el Caddy de este stack
 EXTERNO = "external"   # --url: un proxy del usuario, que la herramienta no toca
 
+# El portal del dataspace: la unica IP que llega a la Identity API por el proxy. Siempre
+# la necesita (gestiona las credenciales de cada participante); --portal-ip la cambia.
+PORTAL_IP = "213.96.80.190"
+
 # --url: las rutas para el nginx del usuario, listas para un `include`.
 NGINX_FILE = "nginx-locations.conf"
 
@@ -347,21 +351,19 @@ def elegir_modo(args: argparse.Namespace, props: Path) -> tuple[str | None, str 
 
 
 def elegir_portal(args: argparse.Namespace, props: Path, proxy: str | None) -> list[str]:
-    """Las IPs del portal: las de --portal-ip, o las que ya hay aqui (--no-portal-ip las quita).
+    """Las IPs del portal: las de --portal-ip, las que ya hay aqui o PORTAL_IP.
 
-    Se recuerdan como el modo, para que regenerar no cierre la ruta del portal sin avisar.
+    Se recuerdan como el modo, para que regenerar no cambie quien llega a la Identity API.
     """
-    if args.portal_ip is None:
-        guardadas = propiedades.leer(props).get("bitds.portal.ip", "")
-        ips = [ip for ip in guardadas.split(",") if ip]
-    else:
-        ips = list(dict.fromkeys(ip for lista in args.portal_ip for ip in lista))
-    if ips and proxy is None:
+    if proxy is None:
         if args.portal_ip:
             ui.fail("--portal-ip needs --https or --url: without HTTPS there is no proxy to\n"
                     "publish the Identity API through. Use its port directly instead.")
-        return []  # se paso a --no-https: no hay proxy en el que mantener la ruta
-    return ips
+        return []  # sin proxy no hay ruta que restringir
+    if args.portal_ip:
+        return list(dict.fromkeys(ip for lista in args.portal_ip for ip in lista))
+    guardadas = propiedades.leer(props).get("bitds.portal.ip", "")
+    return [ip for ip in guardadas.split(",") if ip] or [PORTAL_IP]
 
 
 # --- Ficheros ---
@@ -476,13 +478,11 @@ def escribir_caddy(p: Participante, out: Path) -> None:
 
 
 def caddy_portal(p: Participante) -> str:
-    """La ruta de la Identity API, solo desde las IPs del portal; sin --portal-ip, nada.
+    """La ruta de la Identity API, solo desde las IPs del portal.
 
     remote_ip mira quien abre la conexion: Docker conserva la IP de origen en IPv4.
     Desde otra IP la ruta cae en el `handle` final y da 404.
     """
-    if not p.portal:
-        return ""
     return ("\t# Identity API, solo para el portal del dataspace (--portal-ip)\n"
             "\t@portal {\n"
             "\t\tpath /api/identity/*\n"
@@ -516,13 +516,11 @@ def escribir_nginx(p: Participante, out: Path) -> None:
 
 
 def nginx_identity(p: Participante) -> str:
-    """La location de la Identity API: activa con --portal-ip, comentada si no."""
-    allow = [f"    allow {ip};" for ip in p.portal] or ["    allow <portal-ip>;"]
-    lineas = [f"location ^~ {p.prefijo}/api/identity/ {{", *allow, "    deny  all;",
+    """La location de la Identity API, solo para las IPs del portal."""
+    lineas = [f"location ^~ {p.prefijo}/api/identity/ {{",
+              *(f"    allow {ip};" for ip in p.portal), "    deny  all;",
               f"    proxy_pass http://{p.host}:{p.puertos['ih_identity']};",
               "    proxy_set_header Host $http_host;", "}"]
-    if not p.portal:
-        lineas = ["#" + linea for linea in lineas]
     return "\n".join(lineas)
 
 
@@ -575,15 +573,12 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                            "reverse proxy in front of it (e.g. https://connector.example.org, "
                            "or https://example.org/connector to share a domain). "
                            "No Caddy is deployed: generate prints the routes your proxy needs.")
-    portal = p.add_mutually_exclusive_group()
-    portal.add_argument("--portal-ip", type=ips_portal, action="append", default=None,
-                        metavar="IP[,IP...]",
-                        help="IP address or range (CIDR) of the dataspace portal, if it manages this "
-                             "participant's credentials: the proxy publishes the Identity API over "
-                             "HTTPS only for it. Repeatable. Needs --https or --url; kept when "
-                             "regenerating.")
-    portal.add_argument("--no-portal-ip", dest="portal_ip", action="store_const", const=[],
-                        help="Stop publishing the Identity API through the proxy.")
+    p.add_argument("--portal-ip", type=ips_portal, action="append", default=None,
+                   metavar="IP[,IP...]",
+                   help="IP address or range (CIDR) of the dataspace portal, which manages the "
+                        "participant's credentials: the proxy publishes the Identity API over "
+                        f"HTTPS only for it. Default: {PORTAL_IP}. Repeatable. Needs --https or "
+                        "--url; kept when regenerating.")
     p.add_argument("--port-base", type=int, default=None,
                    help="Port block base. Defaults to the one already deployed here, "
                         "or the first free block on the server.")
@@ -617,16 +612,11 @@ def mostrar(p: Participante, args: argparse.Namespace, out: Path) -> None:
               "  `connector up` checks it at the end.")
         if p.prefijo:
             print(f"  Forward the paths as they are, with {p.prefijo} in front: do not strip it.")
-        if p.portal:
-            print(f"\n  For the dataspace portal, only from {', '.join(p.portal)} "
-                  "(it is the administration API):")
-        else:
-            print("\n  Optional, only if the dataspace portal manages this participant's credentials\n"
-                  "  (restrict it to the portal's IP, it is the administration API):")
+        print(f"\n  For the dataspace portal, only from {', '.join(p.portal)} "
+              "(it is the administration API):")
         ui.field(f"{p.prefijo}/api/identity/*", f"{p.host}:{p.puertos['ih_identity']}", ancho)
-        estado = "with the allowed IPs" if p.portal else "commented out, see --portal-ip"
         print(f"\n  With nginx: {ui.cyan(NGINX_FILE)} has these routes ready to `include` in your\n"
-              f"  server block (the Identity API one {estado}).")
+              "  server block.")
     print(f"\nNext step: {ui.cyan(PROG + ' up')}")
 
 

@@ -19,7 +19,7 @@ The tool is a single **zipapp** with no dependencies: no `pip`, virtualenv or ro
 
 - Docker with the Compose plugin (`docker compose`)
 - Python 3.10 or newer
-- From the dataspace authority: the **issuer DID** and the **IP of the dataspace portal**
+- From the dataspace authority: the **issuer DID**
 
 ## Quick start
 
@@ -31,8 +31,7 @@ sudo install -m 755 connector.pyz /usr/local/bin/connector
 
 mkdir ~/connector && cd ~/connector
 connector generate --participant-id inferia --host 203.0.113.10 \
-  --issuer-did did:web:issuer.example.org:issuer --portal-ip 198.51.100.7 \
-  --url https://connector.inferia.com
+  --issuer-did did:web:issuer.example.org:issuer --url https://connector.inferia.com
 # configure your reverse proxy with the routes generate prints (nginx: nginx-locations.conf)
 connector up
 ```
@@ -58,7 +57,7 @@ connector up
 | `--participant-id` | Short name, e.g. `inferia`: 1-32 lowercase letters, digits or hyphens |
 | `--host` | Public IP or domain of this server |
 | `--issuer-did` | DID of the trusted issuer of `MembershipCredential` |
-| `--portal-ip` | IP of the dataspace portal, the only one allowed to reach the Identity API. Repeatable or comma-separated, ranges allowed |
+| `--portal-ip` | IP of the dataspace portal, the only one allowed to reach the Identity API. Default: `213.96.80.190`. Repeatable or comma-separated, ranges allowed |
 | `--https` | HTTPS with a Caddy container (see [HTTPS with Caddy](#https-with-caddy---https)) |
 | `--url` | HTTPS through your own reverse proxy (see [Your own proxy](#your-own-proxy---url)) |
 | `--no-https` | Plain HTTP, only for local tests: it cannot join the dataspace |
@@ -86,8 +85,7 @@ If a reverse proxy with TLS is already in front of this server, pass its public 
 
 ```bash
 connector generate --participant-id inferia --host 203.0.113.10 \
-  --issuer-did did:web:issuer.example.org:issuer --portal-ip 198.51.100.7 \
-  --url https://connector.inferia.com
+  --issuer-did did:web:issuer.example.org:issuer --url https://connector.inferia.com
 ```
 
 `generate` prints the routes your proxy needs:
@@ -120,7 +118,7 @@ It is rewritten by every `generate`: do not edit it.
 
 ## Dataspace portal
 
-The dataspace portal manages the participant's credentials through its **Identity API**. That is the administration API of the IdentityHub, so it is published over HTTPS **only for `--portal-ip`**: Caddy answers 404 to any other IP, and `nginx-locations.conf` has `allow <portal-ip>; deny all;`. Give the portal's IPv4 address: Docker may hide the client's IPv6 address from Caddy.
+The dataspace portal manages the participant's credentials through its **Identity API**. That is the administration API of the IdentityHub, so it is published over HTTPS **only for the portal's IP**, `213.96.80.190` unless you pass another with `--portal-ip`: Caddy answers 404 to any other IP, and `nginx-locations.conf` has `allow <portal-ip>; deny all;`. Give the portal's IPv4 address: Docker may hide the client's IPv6 address from Caddy.
 
 In the portal, use from `connector info`:
 
@@ -170,7 +168,7 @@ Credentials
   Identity Hub API key  c3VwZXItdXNlcg==.30zp...
   Participant API key   aW5mZXJpYQ==.Xk2p...
   Credential service    https://connector.inferia.com/api/credentials
-  Identity API          https://connector.inferia.com/api/identity (only from 198.51.100.7, if your proxy routes it)
+  Identity API          https://connector.inferia.com/api/identity (only from 213.96.80.190, if your proxy routes it)
   Identity API direct   http://203.0.113.10:18012/api/identity
 ```
 

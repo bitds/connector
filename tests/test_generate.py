@@ -309,11 +309,15 @@ class GenerateCompleto(unittest.TestCase):
                          f"https://{dominio}/api/credentials/v1/participants/acme-labs")
         self.assertEqual(servicios[1]["serviceEndpoint"], f"https://{dominio}/protocol")
 
-    def test_https_sin_portal_no_publica_la_identity_api(self):
+    def test_https_portal_por_defecto(self):
+        # El portal siempre necesita la Identity API: sin --portal-ip, la de PORTAL_IP.
         self.generar_https()
-        caddyfile = (Path(self.dir.name) / "caddy" / "Caddyfile").read_text()
-        self.assertNotIn("/api/identity", caddyfile)
-        self.assertNotIn("18012", caddyfile)
+        d = Path(self.dir.name)
+        caddyfile = (d / "caddy" / "Caddyfile").read_text()
+        self.assertIn(f"remote_ip {generate.PORTAL_IP}\n", caddyfile)
+        self.assertIn("reverse_proxy identityhub:18012", caddyfile)
+        props = propiedades.leer(d / "provider_config_secret.properties")
+        self.assertEqual(props["bitds.portal.ip"], generate.PORTAL_IP)
 
     def test_https_con_portal(self):
         self.generar_https("--portal-ip", "198.51.100.7,198.51.100.0/24",
@@ -329,16 +333,22 @@ class GenerateCompleto(unittest.TestCase):
         props = propiedades.leer(d / "provider_config_secret.properties")
         self.assertEqual(props["bitds.portal.ip"], "198.51.100.7,198.51.100.0/24,2001:db8::1")
 
-    def test_portal_se_recuerda_y_se_quita(self):
+    def test_portal_se_recuerda_al_regenerar(self):
         d = Path(self.dir.name)
         props = d / "provider_config_secret.properties"
         self.generar_https("--portal-ip", "198.51.100.7")
         self.generar("--force", host="1.2.3.4")
         self.assertEqual(propiedades.leer(props)["bitds.portal.ip"], "198.51.100.7")
         self.assertIn("remote_ip 198.51.100.7", (d / "caddy" / "Caddyfile").read_text())
-        self.generar("--force", "--no-portal-ip", host="1.2.3.4")
-        self.assertEqual(propiedades.leer(props)["bitds.portal.ip"], "")
-        self.assertNotIn("/api/identity", (d / "caddy" / "Caddyfile").read_text())
+
+    def test_sin_portal_ip_guardada_usa_la_de_por_defecto(self):
+        # Un despliegue de antes de --portal-ip: al regenerar toma la del portal.
+        d = Path(self.dir.name)
+        props = d / "provider_config_secret.properties"
+        self.generar_https()
+        propiedades.actualizar(props, {"bitds.portal.ip": ""})
+        self.generar("--force", host="1.2.3.4")
+        self.assertEqual(propiedades.leer(props)["bitds.portal.ip"], generate.PORTAL_IP)
 
     def test_portal_sin_proxy(self):
         with self.assertRaises(SystemExit) as error:
@@ -505,9 +515,11 @@ class GenerateCompleto(unittest.TestCase):
         # $host quita el puerto: con --url dominio:puerto el IH buscaria otro DID.
         self.assertIn("proxy_set_header Host $http_host;", nginx)
         self.assertNotIn("Host $host", nginx)
-        # La Identity API va comentada: solo si la usa el portal, y restringida.
-        self.assertIn("#location ^~ /api/identity/ {", nginx)
-        self.assertIn("#    proxy_pass http://203.0.113.10:18012;", nginx)
+        # La Identity API, siempre activa y solo para el portal.
+        self.assertIn("\nlocation ^~ /api/identity/ {\n"
+                      f"    allow {generate.PORTAL_IP};\n    deny  all;\n"
+                      "    proxy_pass http://203.0.113.10:18012;", nginx)
+        self.assertNotIn("#location", nginx)
         self.assertIn(f"include {d / 'nginx-locations.conf'};", nginx)
         self.assertNotRegex(nginx, r"__[A-Z][A-Z_]+__")
 
@@ -518,18 +530,18 @@ class GenerateCompleto(unittest.TestCase):
         self.assertIn("location ^~ /inferia/api/credentials/ {", nginx)
         self.assertIn("location ^~ /inferia/protocol/ {", nginx)
         self.assertIn("location ^~ /inferia/public/ {", nginx)
-        self.assertIn("#location ^~ /inferia/api/identity/ {", nginx)
+        self.assertIn("\nlocation ^~ /inferia/api/identity/ {", nginx)
         # Sin ruta tras el puerto: nginx reenvia la URI con el prefijo, sin quitarlo.
         self.assertNotRegex(nginx, r"proxy_pass http://[^;]+:\d+/")
         self.assertNotRegex(nginx, r"__[A-Z][A-Z_]+__")
 
-    def test_url_con_portal_activa_la_identity_api_en_nginx(self):
+    def test_url_con_portal_ip_propia_en_nginx(self):
         self.generar("--url", "https://example.org/inferia", "--portal-ip", "198.51.100.7,198.51.100.8")
         nginx = (Path(self.dir.name) / "nginx-locations.conf").read_text()
         self.assertIn("\nlocation ^~ /inferia/api/identity/ {\n"
                       "    allow 198.51.100.7;\n    allow 198.51.100.8;\n    deny  all;\n"
                       "    proxy_pass http://203.0.113.10:18012;\n", nginx)
-        self.assertNotIn("<portal-ip>", nginx)
+        self.assertNotIn(generate.PORTAL_IP, nginx)
 
     def test_sin_url_no_hay_snippet_de_nginx(self):
         d = Path(self.dir.name)

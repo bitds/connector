@@ -66,9 +66,11 @@
 >   `str.format`: nginx usa llaves): solo los `location`, para un `include` en el
 >   `server` del usuario. `$http_host` y no `$host`, que quita el puerto del Host.
 >   Se borra al pasar a otro modo.
-> - `--portal-ip` (se recuerda en `bitds.portal.ip`; `--no-portal-ip` lo quita):
->   publica la Identity API por el proxy solo para esas IPs. Caddy: `@portal` con
->   `remote_ip`; nginx: la location activa con `allow`. Exige `--https` o `--url`.
+> - `--portal-ip` (por defecto `PORTAL_IP` = 213.96.80.190, el portal; se recuerda
+>   en `bitds.portal.ip`): la Identity API se publica SIEMPRE por el proxy, solo para
+>   esas IPs, porque el portal la necesita siempre. Caddy: `@portal` con `remote_ip`;
+>   nginx: la location con `allow`. Con `--no-https` no hay proxy: se ignora (pasarla
+>   a mano da error).
 > - Pendiente: credenciales (MembershipCredential del issuer y
 >   `edc.iam.trustedissuer.*`). Sin ellas el conector arranca y DCP funciona
 >   hasta el final, pero las peticiones DSP se rechazan con 401
