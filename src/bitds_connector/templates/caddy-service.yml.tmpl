@@ -1,0 +1,14 @@
+
+  # HTTPS (connector generate --https): termina TLS para {domain} y reenvia al
+  # IdentityHub y al conector. Certificados en ./caddy/data, fuera de los
+  # volumenes, para que `down -v` no obligue a pedirlos otra vez.
+  caddy:
+    image: "{caddy_image}"
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/data:/data
+      - ./caddy/config:/config

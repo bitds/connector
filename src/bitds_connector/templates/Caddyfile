@@ -1,0 +1,26 @@
+# HTTPS del participante. Lo genera `connector generate --https`: no editar a mano.
+# Caddy saca y renueva solo el certificado de Let's Encrypt para este dominio
+# (necesita los puertos 80 y 443 accesibles desde internet).
+# Los marcadores __X__ los sustituye generate.py.
+__DOMAIN__ {
+	# DID document: did:web:__DOMAIN__:__NAME__
+	handle /__NAME__/did.json {
+		reverse_proxy identityhub:__IH_DID__
+	}
+	# Credential Service (DCP): otros participantes piden aqui presentaciones
+	handle /api/credentials/* {
+		reverse_proxy identityhub:__IH_CREDENTIALS__
+	}
+	# DSP
+	handle /protocol/* {
+		reverse_proxy provider:__PROTOCOL__
+	}
+	# Data plane publico
+	handle /public/* {
+		reverse_proxy provider:__PUBLIC__
+	}
+__PORTAL__
+	handle {
+		respond 404
+	}
+}
