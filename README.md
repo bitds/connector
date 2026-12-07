@@ -23,11 +23,9 @@ The tool is a single **zipapp** with no dependencies: no `pip`, virtualenv or ro
 
 ## Quick start
 
-The DCP version is a **pre-release**, so download it by its tag (`releases/latest` is still the version without DCP):
-
 ```bash
-curl -LO https://github.com/bitds/connector/releases/download/v0.2.0-dcp.6/connector.pyz
-curl -LO https://github.com/bitds/connector/releases/download/v0.2.0-dcp.6/connector.pyz.sha256
+curl -LO https://github.com/bitds/connector/releases/latest/download/connector.pyz
+curl -LO https://github.com/bitds/connector/releases/latest/download/connector.pyz.sha256
 sha256sum -c connector.pyz.sha256
 sudo install -m 755 connector.pyz /usr/local/bin/connector
 
