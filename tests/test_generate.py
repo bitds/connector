@@ -628,22 +628,41 @@ class ComprobarDid(unittest.TestCase):
 
     def test_did_correcto(self):
         with self.responder(json.dumps({"id": self.DID}).encode()):
-            self.assertIsNone(up.leer_did(self.URL, self.DID))
+            self.assertEqual(up.leer_did(self.URL, self.DID), (None, False))
 
     def test_otro_did(self):
         # Lo que pasa si el proxy no conserva la cabecera Host.
         with self.responder(json.dumps({"id": "did:web:localhost%3A18014:acme"}).encode()):
-            self.assertIn("not 'did:web:conector.example.org:acme'",
-                          up.leer_did(self.URL, self.DID))
+            fallo, responde = up.leer_did(self.URL, self.DID)
+        self.assertIn("not 'did:web:conector.example.org:acme'", fallo)
+        self.assertTrue(responde)
 
     def test_no_es_json(self):
         with self.responder(b"<html>nginx</html>"):
-            self.assertEqual(up.leer_did(self.URL, self.DID), "the answer is not a DID document")
+            self.assertEqual(up.leer_did(self.URL, self.DID),
+                             ("the answer is not a DID document", True))
 
     def test_error_http(self):
         error = up.urllib.error.HTTPError(self.URL, 404, "Not Found", {}, None)
         with mock.patch.object(up.urllib.request, "urlopen", side_effect=error):
-            self.assertEqual(up.leer_did(self.URL, self.DID), "HTTP 404")
+            # Lo normal con --url antes de configurar el proxy: no es un error.
+            self.assertEqual(up.leer_did(self.URL, self.DID), ("HTTP 404", False))
+
+    def test_proxy_externo_sin_configurar_es_una_nota(self):
+        salida, errores = io.StringIO(), io.StringIO()
+        with mock.patch.object(up, "leer_did", return_value=("HTTP 404", False)), \
+                contextlib.redirect_stdout(salida), contextlib.redirect_stderr(errores):
+            up.comprobar_proxy_externo(self.URL, self.DID)
+        self.assertIn(f"curl {self.URL}", salida.getvalue())
+        self.assertIn(f'"id": "{self.DID}"', salida.getvalue())
+        self.assertEqual(errores.getvalue(), "")
+
+    def test_proxy_externo_con_otro_did_avisa(self):
+        errores = io.StringIO()
+        with mock.patch.object(up, "leer_did", return_value=("it serves the DID 'x'", True)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errores):
+            up.comprobar_proxy_externo(self.URL, self.DID)
+        self.assertIn("Host", errores.getvalue())
 
 
 class Registro(unittest.TestCase):

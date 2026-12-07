@@ -71,14 +71,6 @@ def rutas_proxy(nombre: str, host: str, puertos: dict, prefijo: str = "") -> lis
     ]
 
 
-def puertos_de(props: dict, ih: dict) -> dict:
-    """Los puertos que necesita rutas_proxy, leidos de las properties."""
-    return {"ih_did": ih.get("web.http.did.port", "?"),
-            "ih_credentials": ih.get("web.http.credentials.port", "?"),
-            "protocol": props.get("web.http.protocol.port", "?"),
-            "public": props.get("web.http.public.port", "?")}
-
-
 def url_credential_service(props: dict, ih: dict) -> str:
     """Con HTTPS va por el proxy; sin HTTPS, directo al puerto del IdentityHub."""
     publica = url_publica(props)

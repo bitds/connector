@@ -71,27 +71,31 @@ def esperar_conector(timeout: int, intervalo: int = 5, sondeos_estables: int = 2
                            "provider")
 
 
-def leer_did(url: str, did: str) -> str | None:
-    """None si en la URL se sirve el documento de `did`; si no, lo que fallo."""
+def leer_did(url: str, did: str) -> tuple[str | None, bool]:
+    """(None, _) si en la URL se sirve el documento de `did`; si no, (lo que fallo, responde).
+
+    `responde` es True si la URL contesta, pero con otra cosa: ahi el proxy ya esta
+    configurado, y mal. Un error HTTP o de conexion es lo normal antes de configurarlo.
+    """
     try:
         with urllib.request.urlopen(url, timeout=10) as r:
             cuerpo = r.read()
     except urllib.error.HTTPError as e:
-        return f"HTTP {e.code}"
+        return f"HTTP {e.code}", False
     except OSError as e:
-        return str(getattr(e, "reason", e))
+        return str(getattr(e, "reason", e)), False
     try:
         servido = json.loads(cuerpo).get("id")
     except (ValueError, AttributeError):
-        return "the answer is not a DID document"
+        return "the answer is not a DID document", True
     if servido != did:
         # Pasa si el proxy cambia la cabecera Host: el IdentityHub busca el DID por ella.
-        return f"it serves the DID '{servido}', not '{did}'"
-    return None
+        return f"it serves the DID '{servido}', not '{did}'", True
+    return None, False
 
 
 def comprobar_did_https(timeout: int, intervalo: int = 5) -> None:
-    """Espera a que el did.json se sirva por HTTPS, con certificado valido y el DID correcto.
+    """Comprueba que el did.json se sirve por HTTPS, con certificado valido y el DID correcto.
 
     Solo avisa si no llega: desde la propia maquina puede fallar aunque desde fuera
     funcione (routers sin hairpin NAT), y el stack ya esta arriba.
@@ -99,34 +103,45 @@ def comprobar_did_https(timeout: int, intervalo: int = 5) -> None:
     props = propiedades.leer(info.PROPS_FILE)
     did = props.get("edc.participant.id", "")
     url = info.url_did(did, https=True)
+    if info.proxy(props) == "external":
+        comprobar_proxy_externo(url, did)
+        return
+
+    # Caddy: el primer certificado puede tardar, se espera hasta el timeout.
     limite = time.monotonic() + timeout
     while True:
-        fallo = leer_did(url, did)
+        fallo, _ = leer_did(url, did)
         if fallo is None:
             ui.ok(f"DID document served over HTTPS: {url}")
             return
         if time.monotonic() + intervalo >= limite:
             break
         time.sleep(intervalo)
-
-    consejo = ("check that ports 80 and 443 are open to the internet, and look at\n"
-               "`docker compose logs caddy`.")
-    if info.proxy(props) == "external":
-        ih = propiedades.leer(info.IH_PROPS_FILE)
-        host = props.get("bitds.proxy.target") or "<this server>"
-        prefijo = info.prefijo(props)
-        lista = info.rutas_proxy(props.get("edc.participant.context.id", "?"), host,
-                                 info.puertos_de(props, ih), prefijo)
-        ancho = max(22, *(len(ruta) for ruta, _ in lista))
-        rutas = "\n".join(f"  {ruta:<{ancho}} -> {destino}" for ruta, destino in lista)
-        consejo = ("check that your proxy routes these paths and keeps the\n"
-                   f"original Host header:\n{rutas}")
-        if prefijo:
-            consejo += f"\nForward them as they are, without stripping {prefijo}."
-        consejo += "\nWith nginx, `nginx-locations.conf` in this directory has them ready to include."
     ui.warn(f"Could not fetch the DID document at {url}: {fallo}.\n"
             "If it works from another machine, this server just cannot reach itself by its\n"
-            f"public address and everything is fine. Otherwise {consejo}")
+            "public address and everything is fine. Otherwise check that ports 80 and 443 are\n"
+            "open to the internet, and look at `docker compose logs caddy`.")
+
+
+def comprobar_proxy_externo(url: str, did: str) -> None:
+    """--url: un solo intento. El proxy es del usuario y en el primer `up` lo normal es
+    que aun no este configurado: esperar no lo arregla, y no es un error.
+    """
+    fallo, responde = leer_did(url, did)
+    if fallo is None:
+        ui.ok(f"DID document served over HTTPS: {url}")
+        return
+    if responde:
+        # El proxy contesta, pero no con nuestro DID: reescribe la ruta o pierde el Host.
+        ui.warn(f"The DID document at {url} is wrong: {fallo}.\n"
+                "Your proxy has to forward the paths unchanged and keep the original Host\n"
+                "header, with its port. With nginx, use `nginx-locations.conf` from this directory.")
+        return
+    ui.note(f"The DID document is not reachable yet at {url} ({fallo}).\n"
+            "If your proxy is not configured yet: with nginx, include `nginx-locations.conf`\n"
+            "from this directory in your server block and reload nginx. Then check it with\n"
+            f"  curl {url}\n"
+            f"It has to show \"id\": \"{did}\".")
 
 
 def add_arguments(p: argparse.ArgumentParser) -> None:

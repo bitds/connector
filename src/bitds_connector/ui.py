@@ -38,6 +38,11 @@ def ok(mensaje: str) -> None:
     print(f"{green('OK')} {mensaje}")
 
 
+def note(mensaje: str) -> None:
+    """Informacion para el usuario, no un fallo."""
+    print(f"{cyan('i')}  {mensaje}")
+
+
 def warn(mensaje: str) -> None:
     print(f"{yellow('!')}  {mensaje}", file=sys.stderr)
 

@@ -103,7 +103,7 @@ connector generate --participant-id inferia --host 203.0.113.10 \
 | `/api/identity/*` | `<host>:18012` (Identity API), **only from the portal's IP** |
 
 - Forward the paths **unchanged** and **keep the original `Host` header** (with its port): the IdentityHub uses it to know which DID to serve.
-- `up` checks at the end that the DID document is served correctly. The check can fail from the server itself and still work from outside, if the server cannot reach its own public address.
+- At the end, `up` tries the DID document once. If your proxy is not configured yet, it tells you so and gives the `curl` to check it later; it only warns if the proxy answers with the wrong DID (a rewritten path or a lost `Host`).
 
 **With nginx**, use the `nginx-locations.conf` that `generate` writes: the routes above with your real ports, already restricted to the portal. Include it in your HTTPS `server` block and reload:
 
