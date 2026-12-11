@@ -95,9 +95,9 @@ def resumen(estados: dict | None = None) -> None:
     ih = propiedades.leer(IH_PROPS_FILE)
     did = props.get("edc.participant.id", "?")
     https = usa_https(props)
-    registrado = props.get("bitds.sts.client.secret")
 
     ui.title("Participant")
+    ui.field("Name", props.get("edc.participant.context.id", "?"))
     if estados is not None:
         ui.field("Connector", _pintar_estado(estados.get("provider")))
         ui.field("IdentityHub", _pintar_estado(estados.get("identityhub")))
@@ -109,21 +109,17 @@ def resumen(estados: dict | None = None) -> None:
                        "external": ui.green("yes, your own proxy")}.get(proxy(props), "no"))
     ui.field("DSP callback", props.get("edc.dsp.callback.address", "?"))
     ui.field("Trusted issuer", props.get("edc.iam.trustedissuer.issuerservice.id", "?"))
-    ui.field("STS registered", ui.green("yes") if registrado else ui.yellow("no, run `connector up`"))
 
     ui.title("Ports")
     ui.field("HTTP port", props.get("web.http.port", "?"))
     ui.field("Management port", props.get("web.http.management.port", "?"))
     ui.field("Protocol port", props.get("web.http.protocol.port", "?"))
     ui.field("Public port", props.get("web.http.public.port", "?"))
-    ui.field("IH credentials port", ih.get("web.http.credentials.port", "?"))
-    ui.field("IH DID port", ih.get("web.http.did.port", "?"))
-    ui.field("IH identity port", ih.get("web.http.identity.port", "?"))
 
     ui.title("Credentials")
     ui.field("Management API key", props.get("web.http.management.auth.key", "?"))
-    ui.field("Identity Hub API key", ih.get("edc.ih.api.superuser.key", "?"))
-    ui.field("Participant API key", props.get("bitds.ih.participant.api.key")
+    # Solo la key del participante: la superuser del IH no se muestra nunca.
+    ui.field("Identity Hub API key", props.get("bitds.ih.participant.api.key")
              or ui.yellow("not saved yet, run `connector up`"))
     ui.field("Credential service", url_credential_service(props, ih))
     ruta_identity = ih.get("web.http.identity.path") or "/api/identity"
@@ -132,12 +128,10 @@ def resumen(estados: dict | None = None) -> None:
     if proxy(props) == "caddy" and portal:
         # Caddy la publica solo para el portal (--portal-ip): es el ih_url del portal.
         ui.field("Identity API", f"{url_publica(props)}/api/identity " + ui.dim(f"(only from {portal})"))
-        ui.field("Identity API direct", directa)
     elif proxy(props) == "external":
         # Lo que va en el ih_url del portal, si el proxy publica esta ruta (ver generate).
         nota = f"(only from {portal}, if your proxy routes it)" if portal else "(if your proxy routes it)"
         ui.field("Identity API", f"{url_publica(props)}/api/identity " + ui.dim(nota))
-        ui.field("Identity API direct", directa)
     else:
         ui.field("Identity API", directa)
 

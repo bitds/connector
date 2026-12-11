@@ -123,10 +123,10 @@ The dataspace portal manages the participant's credentials through its **Identit
 In the portal, use from `connector info`:
 
 - **Identity API**: `https://<domain>[/<path>]/api/identity`
-- **Participant API key**: the key for this participant only. `up` saves it when it registers the participant.
-- **Participant name**: the `--participant-id`.
+- **Identity Hub API key**: the key for this participant only. `up` saves it when it registers the participant.
+- **Name**: the `--participant-id`.
 
-Keep the **Identity Hub API key** (super-user) for yourself: it administers every participant in the IdentityHub.
+`connector info` never shows the IdentityHub super-user key (`edc.ih.api.superuser.key` in `identityhub_config_secret.properties`): it administers every participant in the IdentityHub, so keep it for yourself.
 
 ## Ports
 
@@ -149,6 +149,7 @@ If one is taken, the next base (+200) is tried. Vault, PostgreSQL and the STS ar
 
 ```txt
 Participant
+  Name                  inferia
   Connector             running
   IdentityHub           running
   Connector URL         https://connector.inferia.com
@@ -158,18 +159,15 @@ Participant
   HTTPS                 yes, your own proxy
   DSP callback          https://connector.inferia.com/protocol
   Trusted issuer        did:web:issuer.example.org:issuer
-  STS registered        yes
 
 Ports
   ...
 
 Credentials
   Management API key    e38feddb...
-  Identity Hub API key  c3VwZXItdXNlcg==.30zp...
-  Participant API key   aW5mZXJpYQ==.Xk2p...
+  Identity Hub API key  aW5mZXJpYQ==.Xk2p...
   Credential service    https://connector.inferia.com/api/credentials
   Identity API          https://connector.inferia.com/api/identity (only from 213.96.80.190, if your proxy routes it)
-  Identity API direct   http://203.0.113.10:18012/api/identity
 ```
 
 `Connector URL` is the address other participants use. `Internal URL` is this server without the proxy, for the Management API and health checks.
